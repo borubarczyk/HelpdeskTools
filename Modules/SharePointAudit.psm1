@@ -261,6 +261,65 @@ function Get-HTTreeOrder {
     return @($keyed | ForEach-Object { $_.Item })
 }
 
+function ConvertTo-HTDriveItemRow {
+    # Wiersz struktury OneDrive dla elementu dysku (Graph driveItem); -Folders / -Files - gdy zawartość folderu odczytano
+    param (
+        [Parameter(Mandatory)][object]$Item,
+        [string]$DriveId = '',
+        [Parameter(Mandatory)][string]$Path,
+        [int]$Level = 0,
+        [string]$Label = '',
+        [string]$Name = '',
+        [AllowNull()][object]$Folders = $null,
+        [AllowNull()][object]$Files = $null,
+        [string]$ErrorText = ''
+    )
+    $isFolder = [bool]$Item.folder
+    $row = [ordered]@{}
+    if ($Label) { $row.Konto = $Label }
+    $row.Ścieżka = $Path
+    $row.Nazwa = if ($Name) { $Name } else { [string]$Item.name }
+    $row.Poziom = $Level
+    $row.Typ = if ($isFolder) { 'Folder' } else { 'Plik' }
+    $row.Podfoldery = if ($isFolder) { $Folders } else { $null }
+    $row.Pliki = if ($isFolder) { $Files } else { $null }
+    $row.Elementy = if ($isFolder) { [int]$Item.folder.childCount } else { $null }
+    $row.Rozmiar = Format-HTBytes ([long]$Item.size)
+    $row.'Rozmiar (B)' = [long]$Item.size
+    $row.Zmodyfikowano = $Item.lastModifiedDateTime
+    $row.Zmodyfikował = [string]$Item.lastModifiedBy.user.displayName
+    $row.Udostępniony = if ($Item.shared) { 'Tak' } else { '' }
+    $row.Uwagi = $ErrorText
+    $row.Adres = [string]$Item.webUrl
+    $row.__driveId = $DriveId
+    $row.__itemId = [string]$Item.id
+    $row.__flag = if ($ErrorText) { 'warn' } elseif (-not $isFolder) { 'muted' } else { '' }
+    return [PSCustomObject]$row
+}
+
+function Get-HTDriveFolderRows {
+    <#
+        Zawartość jednego folderu dysku jako wiersze struktury (doczytanie głębszego poziomu w drzewie): podfoldery,
+        z -IncludeFiles także pliki, w kolejności drzewa. Podfoldery bez odczytanej zawartości (Podfoldery i Pliki puste).
+    #>
+    param (
+        [Parameter(Mandatory)][string]$DriveId,
+        [Parameter(Mandatory)][string]$ItemId,
+        [Parameter(Mandatory)][string]$Path,
+        [int]$Level = 1,
+        [string]$Label = '',
+        [switch]$IncludeFiles
+    )
+    $select = 'id,name,size,folder,file,lastModifiedDateTime,lastModifiedBy,webUrl,shared'
+    try { $children = @(Invoke-HTGraphRequest -Uri "drives/$DriveId/items/$ItemId/children?`$select=$select" -All | Where-Object { $_ }) }
+    catch { throw (ConvertTo-HTOneDriveErrorText -Message $_.Exception.Message) }
+    $rows = foreach ($c in $children) {
+        if (-not $c.folder -and -not $IncludeFiles) { continue }
+        ConvertTo-HTDriveItemRow -Item $c -DriveId $DriveId -Path "$($Path.TrimEnd('/'))/$($c.name)" -Level $Level -Label $Label
+    }
+    return @(Get-HTTreeOrder -Items @($rows) -Path { param($r) $r.Ścieżka })
+}
+
 function Get-HTOneDriveStructure {
     <#
         Struktura OneDrive konta (Files.Read.All, dostęp do tego OneDrive): wiersz = folder (z -IncludeFiles także plik)
@@ -322,31 +381,10 @@ function Get-HTOneDriveStructure {
     }
     Write-Progress -Activity 'Struktura OneDrive' -Completed
     $sorted = @(Get-HTTreeOrder -Items $entries.ToArray() -Path { param($e) $e.Path })
-    $rows = foreach ($e in $sorted) {
-        $i = $e.Item
-        $isFolder = [bool]$i.folder
-        $row = [ordered]@{}
-        if ($Label) { $row.Konto = $Label }
-        $row.Ścieżka = $e.Path
-        $row.Nazwa = if ($e.Level -eq 0) { "OneDrive (zajęte $(Format-HTBytes ([long]$drive.quota.used)) z $(Format-HTBytes ([long]$drive.quota.total)))" } else { [string]$i.name }
-        $row.Poziom = $e.Level
-        $row.Typ = if ($isFolder) { 'Folder' } else { 'Plik' }
-        $row.Podfoldery = if ($isFolder) { $e.Folders } else { $null }
-        $row.Pliki = if ($isFolder) { $e.Files } else { $null }
-        $row.Elementy = if ($isFolder) { [int]$i.folder.childCount } else { $null }
-        $row.Rozmiar = Format-HTBytes ([long]$i.size)
-        $row.'Rozmiar (B)' = [long]$i.size
-        $row.Zmodyfikowano = $i.lastModifiedDateTime
-        $row.Zmodyfikował = [string]$i.lastModifiedBy.user.displayName
-        $row.Udostępniony = if ($i.shared) { 'Tak' } else { '' }
-        $row.Uwagi = $e.Error
-        $row.Adres = [string]$i.webUrl
-        $row.__driveId = [string]$drive.id
-        $row.__itemId = [string]$i.id
-        $row.__flag = if ($e.Error) { 'warn' } elseif (-not $isFolder) { 'muted' } else { '' }
-        [PSCustomObject]$row
-    }
-    $rows = @($rows)
+    $rows = @(foreach ($e in $sorted) {
+            $name = if ($e.Level -eq 0) { "OneDrive (zajęte $(Format-HTBytes ([long]$drive.quota.used)) z $(Format-HTBytes ([long]$drive.quota.total)))" } else { '' }
+            ConvertTo-HTDriveItemRow -Item $e.Item -DriveId ([string]$drive.id) -Path $e.Path -Level $e.Level -Label $Label -Name $name -Folders $e.Folders -Files $e.Files -ErrorText $e.Error
+        })
     if ($truncated) {
         Write-Log -Message "Struktura OneDrive $($Label): przejrzano $MaxItems elementów (limit) - wynik niepełny." -Type 'Warn'
         $warn = [ordered]@{}
@@ -377,6 +415,110 @@ function ConvertTo-HTFolderStructureText {
         (' ' * (4 * $level)) + $parts[-1]
     }
     return (@($lines) -join "`r`n")
+}
+
+function Get-HTFolderTreeLayout {
+    <#
+        Układ drzewa z wierszy struktury OneDrive (np. widocznych po filtrach): dla każdego konta (kolumna «Konto»)
+        wiersz całego OneDrive (Root), elementy podrzędne każdej ścieżki (Children: ścieżka nadrzędna -> wiersze
+        w kolejności drzewa) i pozostałe wiersze (błędy, ostrzeżenia). Element bez wybranego folderu nadrzędnego trafia
+        pod najbliższego wybranego przodka (albo pod «/»).
+    #>
+    param ([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows)
+    $groups = New-Object System.Collections.Generic.List[object]
+    $byAccount = [ordered]@{}
+    foreach ($r in @($Rows | Where-Object { $_ })) {
+        $account = if ($r.PSObject.Properties.Name -contains 'Konto') { [string]$r.Konto } else { '' }
+        if (-not $byAccount.Contains($account)) { $byAccount[$account] = New-Object System.Collections.Generic.List[object] }
+        $byAccount[$account].Add($r)
+    }
+    foreach ($account in $byAccount.Keys) {
+        $all = $byAccount[$account]
+        $root = @($all | Where-Object { [string]$_.Ścieżka -eq '/' })[0]
+        $items = New-Object System.Collections.Generic.List[object]
+        $others = New-Object System.Collections.Generic.List[object]
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($r in $all) {
+            $path = '/' + ([string]$r.Ścieżka).Trim('/')
+            if ([string]$r.Typ -notin 'Folder', 'Plik') { $others.Add($r); continue }
+            if ($path -eq '/' -or -not $seen.Add($path)) { continue }
+            $items.Add($r)
+        }
+        $folders = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($r in $items) { if ([string]$r.Typ -eq 'Folder') { [void]$folders.Add('/' + ([string]$r.Ścieżka).Trim('/')) } }
+        $children = @{}
+        foreach ($r in @(Get-HTTreeOrder -Items $items.ToArray() -Path { param($x) $x.Ścieżka })) {
+            $parts = @(([string]$r.Ścieżka).Trim('/') -split '/')
+            $parent = '/'
+            for ($n = $parts.Count - 1; $n -ge 1; $n--) {
+                $candidate = '/' + (($parts[0..($n - 1)]) -join '/')
+                if ($folders.Contains($candidate)) { $parent = $candidate; break }
+            }
+            $key = $parent.ToUpperInvariant()
+            if (-not $children.ContainsKey($key)) { $children[$key] = New-Object System.Collections.Generic.List[object] }
+            $children[$key].Add($r)
+        }
+        # Tablice zamiast list - @() na liście List[object] z PSCustomObject kończy się błędem «Argument types do not match»
+        $final = @{}
+        foreach ($k in @($children.Keys)) { $final[$k] = $children[$k].ToArray() }
+        $groups.Add([PSCustomObject]@{ Account = $account; Root = $root; Children = $final; Others = $others.ToArray(); Count = $items.Count })
+    }
+    return $groups.ToArray()
+}
+
+function Get-HTFolderTreeChildren {
+    # Elementy podrzędne ścieżki z układu drzewa (Get-HTFolderTreeLayout)
+    param ([Parameter(Mandatory)][object]$Group, [Parameter(Mandatory)][string]$Path)
+    $key = ('/' + $Path.Trim('/')).ToUpperInvariant()
+    if ($Group.Children.ContainsKey($key)) { return @($Group.Children[$key]) }
+    return @()
+}
+
+function Get-HTFolderTreeDetail {
+    # Opis elementu w drzewie: rozmiar, a dla folderu liczba podfolderów i plików (albo elementów, gdy zawartości nie czytano)
+    param ([Parameter(Mandatory)][object]$Row)
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ([string]$Row.Rozmiar) { $parts.Add([string]$Row.Rozmiar) }
+    if ([string]$Row.Typ -eq 'Folder') {
+        if ($null -ne $Row.Podfoldery -and "$($Row.Podfoldery)" -ne '') { $parts.Add("podfoldery: $($Row.Podfoldery), pliki: $($Row.Pliki)") }
+        elseif ($null -ne $Row.Elementy -and "$($Row.Elementy)" -ne '') { $parts.Add("elementów: $($Row.Elementy)") }
+    }
+    if ([string]$Row.Udostępniony -eq 'Tak') { $parts.Add('udostępniony') }
+    if ([string]$Row.Uwagi) { $parts.Add("uwaga: $($Row.Uwagi)") }
+    return ($parts -join '; ')
+}
+
+function ConvertTo-HTFolderTreeText {
+    <#
+        Drzewo tekstowe (├──, └──, │) z wierszy struktury OneDrive - foldery i pliki z wierszy (np. widocznych po
+        filtrach), kilka kont - osobne drzewa. -Details: rozmiar i liczby podfolderów i plików przy każdym elemencie.
+    #>
+    param ([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows, [switch]$Details)
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($g in @(Get-HTFolderTreeLayout -Rows $Rows)) {
+        if ($out.Count) { $out.Add('') }
+        $title = if ($g.Root) { [string]$g.Root.Nazwa } else { 'OneDrive' }
+        if ($g.Account) { $title = "$($g.Account) - $title" }
+        if ($Details -and $g.Root) { $d = Get-HTFolderTreeDetail -Row $g.Root; if ($d) { $title += "  [$d]" } }
+        $out.Add($title)
+        $walk = $null
+        $walk = {
+            param([string]$Path, [string]$Prefix)
+            $kids = @(Get-HTFolderTreeChildren -Group $g -Path $Path)
+            for ($i = 0; $i -lt $kids.Count; $i++) {
+                $k = $kids[$i]
+                $last = $i -eq $kids.Count - 1
+                $name = ([string]$k.Ścieżka).TrimEnd('/').Split('/')[-1]
+                $line = $Prefix + $(if ($last) { '└── ' } else { '├── ' }) + $name + $(if ([string]$k.Typ -eq 'Folder') { '/' } else { '' })
+                if ($Details) { $d = Get-HTFolderTreeDetail -Row $k; if ($d) { $line += "  [$d]" } }
+                $out.Add($line)
+                if ([string]$k.Typ -eq 'Folder') { & $walk ([string]$k.Ścieżka) ($Prefix + $(if ($last) { '    ' } else { '│   ' })) }
+            }
+        }
+        & $walk '/' ''
+        foreach ($o in $g.Others) { $out.Add("($($o.Typ): $(@($o.Nazwa, $o.Uwagi | Where-Object { $_ }) -join ' - '))") }
+    }
+    return ($out -join "`r`n")
 }
 #endregion
 

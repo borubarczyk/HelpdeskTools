@@ -193,3 +193,64 @@ Describe "Adres OneDrive i nadanie dostępu bez dostępu do treści" {
         Get-HTProfileValue -Data $null -Name 'PersonalUrl' | Should -Be ''
     }
 }
+
+Describe "Drzewo OneDrive: układ, tekst ├── └── i doczytywanie folderu" {
+    BeforeAll {
+        $script:TreeRows = @(
+            [PSCustomObject]@{ Ścieżka = '/'; Nazwa = 'OneDrive (zajęte 3,0 KB z 1,0 TB)'; Typ = 'Folder'; Rozmiar = '3,0 KB'; Podfoldery = 2; Pliki = 1; Elementy = 3 }
+            [PSCustomObject]@{ Ścieżka = '/Dokumenty'; Nazwa = 'Dokumenty'; Typ = 'Folder'; Rozmiar = '2,9 KB'; Podfoldery = 2; Pliki = 1; Elementy = 3; Udostępniony = 'Tak' }
+            [PSCustomObject]@{ Ścieżka = '/Dokumenty/Faktury'; Nazwa = 'Faktury'; Typ = 'Folder'; Rozmiar = '1,5 KB'; Podfoldery = $null; Pliki = $null; Elementy = 1 }
+            [PSCustomObject]@{ Ścieżka = '/Dokumenty/plik.docx'; Nazwa = 'plik.docx'; Typ = 'Plik'; Rozmiar = '500,0 B' }
+            [PSCustomObject]@{ Ścieżka = '/Dokumenty/Umowy'; Nazwa = 'Umowy'; Typ = 'Folder'; Rozmiar = '1,0 KB'; Podfoldery = 0; Pliki = 1; Elementy = 1 }
+            [PSCustomObject]@{ Ścieżka = '/Zdjęcia'; Nazwa = 'Zdjęcia'; Typ = 'Folder'; Rozmiar = '0,0 B'; Podfoldery = 0; Pliki = 0; Elementy = 0 }
+        )
+    }
+
+    It "rysuje drzewo tekstowe ze znakami ├── └── │ i ukośnikiem przy folderach" {
+        $expected = @(
+            'OneDrive (zajęte 3,0 KB z 1,0 TB)'
+            '├── Dokumenty/'
+            '│   ├── Faktury/'
+            '│   ├── plik.docx'
+            '│   └── Umowy/'
+            '└── Zdjęcia/'
+        ) -join "`r`n"
+        ConvertTo-HTFolderTreeText -Rows $script:TreeRows | Should -Be $expected
+    }
+
+    It "ze szczegółami: rozmiar, podfoldery i pliki, elementy przy folderze bez odczytanej zawartości, udostępnienie" {
+        $lines = @((ConvertTo-HTFolderTreeText -Rows $script:TreeRows -Details) -split "`r`n")
+        $lines[1] | Should -Be '├── Dokumenty/  [2,9 KB; podfoldery: 2, pliki: 1; udostępniony]'
+        $lines[2] | Should -Be '│   ├── Faktury/  [1,5 KB; elementów: 1]'
+        $lines[3] | Should -Be '│   ├── plik.docx  [500,0 B]'
+    }
+
+    It "kilka kont - osobne drzewa; element bez wybranego folderu nadrzędnego pod najbliższym przodkiem; błąd na końcu" {
+        $rows = @(
+            [PSCustomObject]@{ Konto = 'jan@firma.pl'; Ścieżka = '/'; Nazwa = 'OneDrive'; Typ = 'Folder' }
+            [PSCustomObject]@{ Konto = 'jan@firma.pl'; Ścieżka = '/A/B/C'; Nazwa = 'C'; Typ = 'Folder' }
+            [PSCustomObject]@{ Konto = 'jan@firma.pl'; Ścieżka = '/A'; Nazwa = 'A'; Typ = 'Folder' }
+            [PSCustomObject]@{ Konto = 'anna@firma.pl'; Typ = 'Błąd'; Uwagi = 'Brak dostępu' }
+        )
+        $text = ConvertTo-HTFolderTreeText -Rows $rows
+        $text | Should -Be ((@('jan@firma.pl - OneDrive', '└── A/', '    └── C/', '', 'anna@firma.pl - OneDrive', '(Błąd: Brak dostępu)') -join "`r`n"))
+        $layout = @(Get-HTFolderTreeLayout -Rows $rows)
+        $layout.Count | Should -Be 2
+        @(Get-HTFolderTreeChildren -Group $layout[0] -Path '/a' | ForEach-Object { $_.Ścieżka }) | Should -Be @('/A/B/C')
+    }
+
+    It "doczytuje zawartość folderu jako wiersze kolejnego poziomu (pliki tylko z -IncludeFiles)" {
+        Mock -ModuleName SharePointAudit Invoke-HTGraphRequest {
+            if ($Uri -notlike 'drives/d1/items/fakt/children*' -or -not $All) { throw "Zły adres: $Uri" }
+            @((New-HTTestDriveItem -Id 'r2027' -Name '2027' -Children 2), (New-HTTestDriveItem -Id 'r2026' -Name '2026' -Children 0), (New-HTTestDriveItem -Id 'fx' -Name 'zestawienie.xlsx' -Size 2048))
+        }
+        $rows = @(Get-HTDriveFolderRows -DriveId 'd1' -ItemId 'fakt' -Path '/Dokumenty/Faktury' -Level 2 -Label 'jan@firma.pl')
+        @($rows | ForEach-Object { $_.Ścieżka }) | Should -Be @('/Dokumenty/Faktury/2026', '/Dokumenty/Faktury/2027')
+        $rows[1].Poziom | Should -Be 2
+        $rows[1].Elementy | Should -Be 2
+        $rows[1].Podfoldery | Should -BeNullOrEmpty
+        $rows[1].Konto | Should -Be 'jan@firma.pl'
+        $rows[1].__itemId | Should -Be 'r2027'
+        @(Get-HTDriveFolderRows -DriveId 'd1' -ItemId 'fakt' -Path '/Dokumenty/Faktury' -IncludeFiles | Where-Object { $_.Typ -eq 'Plik' }).Count | Should -Be 1
+    }
+}
