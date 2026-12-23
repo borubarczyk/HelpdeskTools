@@ -840,7 +840,7 @@ Register-HTModule -Workspace 'M365' -Category 'Cykl życia' -Key 'm365.offboardi
                     & $run 'Dostęp przełożonego do OneDrive' {
                         $mgr = Get-HTM365UserManager -Id $t.Id
                         if (-not $mgr) { throw 'konto nie ma przełożonego (ustaw go w module «Przełożony»)' }
-                        $site = Grant-HTOneDriveAccess -UserId $t.Id -GrantTo @($mgr.userPrincipalName) -AdminConnection $adminConnection
+                        $site = Grant-HTOneDriveAccess -UserId $t.Id -UserPrincipalName ([string]$t.UserPrincipalName) -GrantTo @($mgr.userPrincipalName) -AdminConnection $adminConnection
                         "$($mgr.userPrincipalName) - $site"
                     }
                 }
@@ -1586,14 +1586,14 @@ Register-HTModule -Workspace 'M365' -Category 'Cykl życia' -Key 'm365.onedrive'
                 if (-not $mgr) { throw 'brak przełożonego - wpisz UPN osoby' }
                 $who = $mgr.userPrincipalName
             }
-            $site = Grant-HTOneDriveAccess -UserId $t.Id -GrantTo @($who) -AdminConnection $admin
+            $site = Grant-HTOneDriveAccess -UserId $t.Id -UserPrincipalName ([string]$t.UserPrincipalName) -GrantTo @($who) -AdminConnection $admin
             if ($days -gt 0) { [void](New-HTScheduledJob -Type 'RevokeOneDriveAccess' -RunAt (Get-Date).AddDays($days) -Object (Get-HTM365Label $t) -Description "Odebranie dostępu $who do OneDrive" -Data @{ SiteUrl = $site; Users = @($who) }) }
             @{ Szczegóły = "$who - administrator OneDrive$(if ($days -gt 0) { ", odebranie: $((Get-Date).AddDays($days).ToString('yyyy-MM-dd'))" })"; OneDrive = $site }
         }
     } | Out-Null
     Add-HTButton -Parent $row -Module $m -Text 'Otwórz OneDrive' -Icon 'E8A7' -OnClick {
         param($m)
-        foreach ($t in @(Get-HTTargets -Module $m | Select-Object -First 3)) { try { Start-Process (Get-HTOneDriveSiteUrl -UserId $t.Id) } catch { Show-HTError "OneDrive $(Get-HTM365Label $t)" $_ } }
+        foreach ($t in @(Get-HTTargets -Module $m | Select-Object -First 3)) { try { Start-Process (Get-HTOneDriveSiteUrl -UserId $t.Id -UserPrincipalName ([string]$t.UserPrincipalName) -AllowGuess) } catch { Show-HTError "OneDrive $(Get-HTM365Label $t)" $_ } }
     } | Out-Null
     $row2 = Add-HTToolbarRow -Module $m -Title 'Udostępnienia'
     $m.C.External = Add-HTCheckBox -Parent $row2 -Text 'Tylko anonimowe i zewnętrzne' -Checked $true
@@ -1666,15 +1666,255 @@ function Invoke-HTOneDriveSelfAccess {
         param($t)
         # Własny OneDrive: dostęp już jest, a odebranie roli usunęłoby administratora własnego OneDrive
         if ([string]$t.UserPrincipalName -ieq $me) { throw 'to Twoje konto - masz już dostęp do swojego OneDrive' }
-        $site = Grant-HTOneDriveAccess -UserId $t.Id -GrantTo @($me) -AdminConnection $admin
+        $site = Grant-HTOneDriveAccess -UserId $t.Id -UserPrincipalName ([string]$t.UserPrincipalName) -GrantTo @($me) -AdminConnection $admin
         if ($days -gt 0) { [void](New-HTScheduledJob -Type 'RevokeOneDriveAccess' -RunAt (Get-Date).AddDays($days) -Object (Get-HTM365Label $t) -Description "Odebranie dostępu $me do OneDrive" -Data @{ SiteUrl = $site; Users = @($me) }) }
         @{ Szczegóły = "$me - administrator OneDrive$(if ($days -gt 0) { ", odebranie: $((Get-Date).AddDays($days).ToString('yyyy-MM-dd HH:mm'))" })"; OneDrive = $site }
     }
     Show-HTToast 'Dostęp nadany. Odczyt struktury może przez kilka minut jeszcze zwracać brak dostępu - wtedy pobierz ją ponownie.' 'info' 8
 }
 
+# Drzewo OneDrive w oknie: rozwijanie / zwijanie jak w Eksploratorze, doczytywanie poziomów spoza zakresu, tekst ├── └──
+$script:ODTreeXaml = @'
+<DockPanel>
+  <TextBlock x:Name="odtInfo" DockPanel.Dock="Top" Foreground="#8791A5" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,8"/>
+  <Border Style="{StaticResource Card}" Padding="6">
+    <TreeView x:Name="odtTree" BorderThickness="0" Background="Transparent" VirtualizingPanel.IsVirtualizing="True"/>
+  </Border>
+</DockPanel>
+'@
+
+$script:ODTreeEvents = @{
+    Expanded    = {
+        param($s, $e)
+        $node = $e.OriginalSource
+        if ($node -is [System.Windows.Controls.TreeViewItem]) { Expand-HTOneDriveTreeNode -Node $node -Window ([System.Windows.Window]::GetWindow($node)) }
+    }
+    # Dwuklik: plik - przeglądarka; folder - rozwinięcie jak w Eksploratorze (otwarcie folderu - przycisk «Otwórz»)
+    DoubleClick = {
+        param($s, $e)
+        $node = $s.SelectedItem
+        if ($node -is [System.Windows.Controls.TreeViewItem] -and $node.Tag -and $node.Tag -isnot [string] -and [string]$node.Tag.Typ -eq 'Plik' -and [string]$node.Tag.Adres) { Start-Process ([string]$node.Tag.Adres); $e.Handled = $true }
+    }
+    Open        = {
+        param($s, $e)
+        $node = [System.Windows.Window]::GetWindow($s).FindName('odtTree').SelectedItem
+        if ($node -is [System.Windows.Controls.TreeViewItem] -and $node.Tag -and $node.Tag -isnot [string] -and [string]$node.Tag.Adres) { Start-Process ([string]$node.Tag.Adres) }
+        else { Show-HTToast 'Zaznacz folder albo plik w drzewie.' 'info' }
+    }
+    ExpandAll   = { param($s, $e) Set-HTOneDriveTreeExpanded -Window ([System.Windows.Window]::GetWindow($s)) -Expanded $true }
+    CollapseAll = { param($s, $e) Set-HTOneDriveTreeExpanded -Window ([System.Windows.Window]::GetWindow($s)) -Expanded $false }
+    CopyText    = {
+        param($s, $e)
+        $text = Get-HTOneDriveTreeWindowText -Window ([System.Windows.Window]::GetWindow($s))
+        if ($text) { Set-HTClipboard $text; Show-HTToast 'Skopiowano drzewo jako tekst.' 'ok' }
+    }
+    ShowText    = {
+        param($s, $e)
+        $w = [System.Windows.Window]::GetWindow($s)
+        Show-HTTextDialog -Title 'Drzewo OneDrive (tekst)' -Subtitle 'Do wklejenia w zgłoszenie, e-mail albo dokumentację - także elementy doczytane w drzewie' -Text (Get-HTOneDriveTreeWindowText -Window $w)
+    }
+    SaveText    = {
+        param($s, $e)
+        $w = [System.Windows.Window]::GetWindow($s)
+        $dialog = New-Object Microsoft.Win32.SaveFileDialog
+        $dialog.Filter = 'Plik tekstowy (*.txt)|*.txt'
+        $dialog.FileName = "OneDrive_$(([string]$w.Tag.FileLabel) -replace '[^\w\.-]', '_')_$(Get-Date -Format 'yyyyMMdd_HHmm').txt"
+        $dialog.InitialDirectory = Get-HTExportDirectory
+        if ($dialog.ShowDialog($w) -ne $true) { return }
+        try {
+            # UTF-8 z BOM - znaki drzewa (├── └──) czytelne też w starszych edytorach
+            [System.IO.File]::WriteAllText($dialog.FileName, (Get-HTOneDriveTreeWindowText -Window $w), (New-Object System.Text.UTF8Encoding($true)))
+            Show-HTToast "Zapisano: $($dialog.FileName)" 'ok'
+        }
+        catch { Show-HTError 'Nie zapisano pliku z drzewem.' $_ }
+    }
+}
+
+function New-HTOneDriveTreeNode {
+    <#
+        Węzeł drzewa: ikona, nazwa i opis (rozmiar, liczby). -HasChildren: elementy podrzędne są w wierszach - węzły
+        powstają przy rozwinięciu; folder bez odczytanej zawartości - doczytanie z Microsoft Graph po rozwinięciu.
+    #>
+    param([Parameter(Mandatory)][object]$Row, [string]$Text = '', [switch]$HasChildren)
+    $isFolder = [string]$Row.Typ -eq 'Folder'
+    $node = New-Object System.Windows.Controls.TreeViewItem
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $sp.Orientation = 'Horizontal'
+    $glyph = New-HTGlyphBlock -Code $(if ($isFolder) { 'E8B7' } else { 'E8A5' }) -Size 13 -Color $(if ($isFolder) { '#8CB0FF' } else { '#8791A5' })
+    $glyph.Margin = '0,0,8,0'
+    [void]$sp.Children.Add($glyph)
+    $label = New-Object System.Windows.Controls.TextBlock
+    $label.Text = if ($Text) { $Text } else { ([string]$Row.Ścieżka).TrimEnd('/').Split('/')[-1] }
+    $label.VerticalAlignment = 'Center'
+    if ($Text) { $label.FontWeight = 'SemiBold' }
+    [void]$sp.Children.Add($label)
+    $detail = Get-HTFolderTreeDetail -Row $Row
+    if ($detail) {
+        $d = New-Object System.Windows.Controls.TextBlock
+        $d.Text = "   $detail"
+        $d.Foreground = Get-HTBrush $(if ([string]$Row.Uwagi) { '#F0B45A' } else { '#7B8496' })
+        $d.FontSize = 12
+        $d.VerticalAlignment = 'Center'
+        [void]$sp.Children.Add($d)
+    }
+    $node.Header = $sp
+    $node.Tag = $Row
+    $node.ToolTip = "$([string]$Row.Ścieżka)$(if ([string]$Row.Zmodyfikowano) { "`nZmodyfikowano: $($Row.Zmodyfikowano) ($($Row.Zmodyfikował))" })`nDwuklik - otwarcie w przeglądarce"
+    $pending = if ($HasChildren) { '__layout__' }
+    elseif ($isFolder -and ($null -eq $Row.Podfoldery -or "$($Row.Podfoldery)" -eq '') -and [int]$Row.Elementy -gt 0 -and [string]$Row.__itemId) { '__placeholder__' }
+    else { '' }
+    if ($pending) {
+        $placeholder = New-Object System.Windows.Controls.TreeViewItem
+        $placeholder.Header = 'Ładowanie…'
+        $placeholder.Tag = $pending
+        [void]$node.Items.Add($placeholder)
+    }
+    return $node
+}
+
+function Add-HTOneDriveTreeChildren {
+    # Węzły podrzędne ścieżki z układu drzewa (jeden poziom - głębsze powstają przy rozwinięciu)
+    param([Parameter(Mandatory)]$Parent, [Parameter(Mandatory)][object]$Group, [Parameter(Mandatory)][string]$Path)
+    foreach ($r in @(Get-HTFolderTreeChildren -Group $Group -Path $Path)) {
+        $has = [string]$r.Typ -eq 'Folder' -and @(Get-HTFolderTreeChildren -Group $Group -Path ([string]$r.Ścieżka)).Count -gt 0
+        [void]$Parent.Items.Add((New-HTOneDriveTreeNode -Row $r -HasChildren:$has))
+    }
+}
+
+function New-HTOneDriveTreeWindow {
+    # Okno drzewa z wierszy struktury (kopie - doczytane poziomy nie zmieniają tabeli wyników)
+    param([Parameter(Mandatory)][object[]]$Rows, [switch]$IncludeFiles)
+    $copies = New-Object System.Collections.Generic.List[object]
+    foreach ($r in $Rows) { if ($r) { $copies.Add($r.PSObject.Copy()) } }
+    $layout = @(Get-HTFolderTreeLayout -Rows $copies.ToArray())
+    $accounts = @($layout | ForEach-Object { $_.Account } | Where-Object { $_ })
+    $w = New-HTDialog -Title 'Drzewo OneDrive' -Subtitle $(if ($accounts.Count) { $accounts -join ', ' } else { 'Struktura folderów jak w Eksploratorze' }) -Body $script:ODTreeXaml -Icon 'E8B7' -OkText 'Zamknij' -NoCancel -Width 900 -Height 680 -Resizable
+    $w.Tag.Rows = $copies
+    $w.Tag.IncludeFiles = [bool]$IncludeFiles
+    $w.Tag.FileLabel = $(if ($accounts.Count -eq 1) { $accounts[0] } elseif ($accounts.Count) { 'konta' } else { 'struktura' })
+    $w.Tag.Groups = @{}
+    foreach ($g in $layout) { $w.Tag.Groups[[string]$g.Account] = $g }
+    $tree = $w.FindName('odtTree')
+    foreach ($g in $layout) {
+        $rootRow = if ($g.Root) { $g.Root } else { [PSCustomObject]@{ Ścieżka = '/'; Typ = 'Folder'; Nazwa = 'OneDrive'; Podfoldery = 0; Pliki = 0 } }
+        $title = "$(if ($g.Account) { "$($g.Account) - " })$([string]$rootRow.Nazwa)"
+        $rootNode = New-HTOneDriveTreeNode -Row $rootRow -Text $title
+        Add-HTOneDriveTreeChildren -Parent $rootNode -Group $g -Path '/'
+        foreach ($o in $g.Others) {
+            $info = New-Object System.Windows.Controls.TreeViewItem
+            $info.Header = "$($o.Typ): $(@($o.Nazwa, $o.Uwagi | Where-Object { $_ }) -join ' - ')"
+            $info.Foreground = Get-HTBrush '#F0B45A'
+            $info.Tag = '__info__'
+            [void]$rootNode.Items.Add($info)
+        }
+        $rootNode.IsExpanded = $true
+        [void]$tree.Items.Add($rootNode)
+    }
+    $tree.AddHandler([System.Windows.Controls.TreeViewItem]::ExpandedEvent, [System.Windows.RoutedEventHandler]$script:ODTreeEvents.Expanded)
+    $tree.add_MouseDoubleClick($script:ODTreeEvents.DoubleClick)
+    $folders = @($copies | Where-Object { [string]$_.Typ -eq 'Folder' -and [string]$_.Ścieżka -ne '/' }).Count
+    $files = @($copies | Where-Object { [string]$_.Typ -eq 'Plik' }).Count
+    $w.FindName('odtInfo').Text = "Folderów: $folders$(if ($files) { ", plików: $files" }). Foldery spoza odczytanych poziomów doczytują się po rozwinięciu. «Kopiuj tekst» i «Zapisz .txt» - drzewo ze znakami ├── └── (z elementami doczytanymi tutaj)."
+    $extra = $w.FindName('dlgExtra')
+    $w.Tag.Details = New-Object System.Windows.Controls.CheckBox
+    $w.Tag.Details.Content = 'Tekst ze szczegółami'
+    $w.Tag.Details.IsChecked = $true
+    $w.Tag.Details.ToolTip = 'Rozmiar oraz liczby podfolderów i plików przy każdym elemencie drzewa tekstowego'
+    $w.Tag.Details.VerticalAlignment = 'Center'
+    $w.Tag.Details.Margin = '0,0,12,0'
+    [void]$extra.Children.Add($w.Tag.Details)
+    foreach ($b in @(
+            @{ Text = 'Otwórz'; Icon = 'E8A7'; Tip = 'Zaznaczony folder albo plik w przeglądarce'; Event = 'Open' }
+            @{ Text = 'Rozwiń'; Icon = 'E70D'; Tip = 'Rozwija odczytane foldery (bez doczytywania kolejnych poziomów)'; Event = 'ExpandAll' }
+            @{ Text = 'Zwiń'; Icon = 'E70E'; Tip = 'Zwija wszystkie foldery'; Event = 'CollapseAll' }
+            @{ Text = 'Kopiuj tekst'; Icon = 'E8C8'; Tip = 'Drzewo tekstowe do schowka'; Event = 'CopyText' }
+            @{ Text = 'Pokaż tekst'; Icon = 'E8A5'; Tip = 'Drzewo tekstowe w oknie'; Event = 'ShowText' }
+            @{ Text = 'Zapisz .txt…'; Icon = 'E74E'; Tip = 'Drzewo tekstowe do pliku (UTF-8)'; Event = 'SaveText' }
+        )) {
+        $btn = New-HTButton -Text $b.Text -Icon $b.Icon -ToolTip $b.Tip
+        $btn.Margin = '0,0,6,0'
+        $btn.add_Click($script:ODTreeEvents[$b.Event])
+        [void]$extra.Children.Add($btn)
+    }
+    return $w
+}
+
+function Expand-HTOneDriveTreeNode {
+    # Doczytanie zawartości folderu po rozwinięciu (poziom spoza zakresu odczytu)
+    param([Parameter(Mandatory)]$Node, $Window)
+    if ($Node.Items.Count -ne 1 -or -not $Window -or [string]$Node.Items[0].Tag -notin '__placeholder__', '__layout__') { return }
+    $row = $Node.Tag
+    $account = if ($row.PSObject.Properties.Name -contains 'Konto') { [string]$row.Konto } else { '' }
+    if ([string]$Node.Items[0].Tag -eq '__layout__') {
+        $Node.Items.Clear()
+        Add-HTOneDriveTreeChildren -Parent $Node -Group $Window.Tag.Groups[$account] -Path ([string]$row.Ścieżka)
+        return
+    }
+    $Node.Items.Clear()
+    $Window.Cursor = [System.Windows.Input.Cursors]::Wait
+    try {
+        $children = @(Get-HTDriveFolderRows -DriveId ([string]$row.__driveId) -ItemId ([string]$row.__itemId) -Path ([string]$row.Ścieżka) -Level ([int]$row.Poziom + 1) -Label $account -IncludeFiles:([bool]$Window.Tag.IncludeFiles))
+        $row.Podfoldery = @($children | Where-Object { [string]$_.Typ -eq 'Folder' }).Count
+        $row.Pliki = if ($Window.Tag.IncludeFiles) { @($children | Where-Object { [string]$_.Typ -eq 'Plik' }).Count } else { [int]$row.Elementy - [int]$row.Podfoldery }
+        foreach ($c in $children) {
+            $Window.Tag.Rows.Add($c)
+            [void]$Node.Items.Add((New-HTOneDriveTreeNode -Row $c))
+        }
+        if (-not $children.Count) {
+            $empty = New-Object System.Windows.Controls.TreeViewItem
+            $empty.Header = '(brak podfolderów)'
+            $empty.Foreground = Get-HTBrush '#7B8496'
+            $empty.Tag = '__info__'
+            [void]$Node.Items.Add($empty)
+        }
+    }
+    catch {
+        $err = New-Object System.Windows.Controls.TreeViewItem
+        $err.Header = "Nie odczytano: $($_.Exception.Message)"
+        $err.Foreground = Get-HTBrush '#FF7A86'
+        $err.Tag = '__info__'
+        [void]$Node.Items.Add($err)
+        Write-Log -Message "Drzewo OneDrive $($row.Ścieżka): $($_.Exception.Message)" -Type 'Warn'
+    }
+    finally { $Window.Cursor = $null }
+}
+
+function Set-HTOneDriveTreeExpanded {
+    # Rozwinięcie albo zwinięcie odczytanych folderów (rozwinięcie nie doczytuje kolejnych poziomów)
+    param([Parameter(Mandatory)]$Window, [bool]$Expanded)
+    $stack = New-Object System.Collections.Stack
+    foreach ($n in $Window.FindName('odtTree').Items) { $stack.Push($n) }
+    while ($stack.Count) {
+        $n = $stack.Pop()
+        if ($n -isnot [System.Windows.Controls.TreeViewItem] -or $n.Tag -is [string]) { continue }
+        $remote = $n.Items.Count -eq 1 -and [string]$n.Items[0].Tag -eq '__placeholder__'
+        # Zwinięcie zostawia rozwinięty węzeł konta (całego OneDrive); rozwinięcie nie doczytuje z Microsoft Graph
+        if (-not $Expanded) { if ($n.Parent -isnot [System.Windows.Controls.TreeView]) { $n.IsExpanded = $false } }
+        elseif (-not $remote -and $n.Items.Count) {
+            if ([string]$n.Items[0].Tag -eq '__layout__') { Expand-HTOneDriveTreeNode -Node $n -Window $Window }
+            $n.IsExpanded = $true
+        }
+        foreach ($c in $n.Items) { $stack.Push($c) }
+    }
+}
+
+function Get-HTOneDriveTreeWindowText {
+    param([Parameter(Mandatory)]$Window)
+    return (ConvertTo-HTFolderTreeText -Rows $Window.Tag.Rows.ToArray() -Details:($Window.Tag.Details.IsChecked -eq $true))
+}
+
+function Show-HTOneDriveTree {
+    # Drzewo z widocznych wierszy wyników (z filtrami) albo z zaznaczonych (-Rows)
+    param([Parameter(Mandatory)][hashtable]$Module, [object[]]$Rows)
+    $source = if ($Rows) { @($Rows) } else { @(Get-HTResultSelection -Module $Module -AllVisible) }
+    $source = @($source | Where-Object { $_ -and $_.PSObject.Properties.Name -contains 'Ścieżka' })
+    if (-not $source.Count) { Show-HTWarning 'Najpierw pobierz strukturę («Pokaż strukturę») - drzewo powstaje z wierszy wyników (z filtrami).' -Title 'Drzewo OneDrive'; return }
+    $w = New-HTOneDriveTreeWindow -Rows $source -IncludeFiles:(Test-HTChecked $Module.C.Files)
+    [void](Invoke-HTDialog $w)
+}
+
 Register-HTModule -Workspace 'M365' -Category 'Konto' -Key 'm365.odtree' -Title 'Struktura OneDrive' -Icon 'E8B7' -Service 'Graph' `
-    -Description 'Foldery OneDrive zaznaczonych kont (opcjonalnie także pliki): ścieżka, poziom, liczba podfolderów i plików, rozmiar zawartości, ostatnia zmiana i udostępnienie - z filtrami, eksportem i kopiowaniem jako struktura folderów do SharePoint. Cudzy OneDrive wymaga dostępu: «Nadaj mi dostęp» nadaje rolę administratora tego OneDrive z odebraniem po N dniach.' -Build {
+    -Description 'Foldery OneDrive zaznaczonych kont (opcjonalnie także pliki): ścieżka, poziom, liczba podfolderów i plików, rozmiar zawartości, ostatnia zmiana i udostępnienie - tabela z filtrami i eksportem do Excela, «Drzewo» - drzewo folderów do rozwijania (jak w Eksploratorze) i drzewo tekstowe do skopiowania albo zapisania jako .txt, kopiowanie jako struktura folderów do SharePoint. Cudzy OneDrive wymaga dostępu: «Nadaj mi dostęp» nadaje rolę administratora tego OneDrive z odebraniem po N dniach.' -Build {
     param($m)
     $row = Add-HTToolbarRow -Module $m -Title 'Zakres'
     Add-HTLabel -Parent $row -Text 'Poziomy folderów (0 - wszystkie):' | Out-Null
@@ -1683,15 +1923,16 @@ Register-HTModule -Workspace 'M365' -Category 'Konto' -Key 'm365.odtree' -Title 
     Add-HTLabel -Parent $row -Text 'Limit elementów:' | Out-Null
     $m.C.Max = Add-HTNumeric -Parent $row -Value 50000 -Minimum 100 -Maximum 5000000 -Width 90
     Add-HTButton -Parent $row -Module $m -Text 'Pokaż strukturę' -Icon 'E8B7' -Primary -ToolTip 'Odczyt przez Microsoft Graph (Files.Read.All); duże OneDrive - mniej poziomów albo niższy limit' -OnClick { param($m) Invoke-HTOneDriveTreeQuery -Module $m } | Out-Null
+    Add-HTButton -Parent $row -Module $m -Text 'Drzewo' -Icon 'E8FD' -ToolTip 'Wyniki (z filtrami) jako drzewo folderów do rozwijania i zwijania; drzewo tekstowe ├── └── do skopiowania albo zapisania jako .txt' -OnClick { param($m) Show-HTOneDriveTree -Module $m } | Out-Null
     $row2 = Add-HTToolbarRow -Module $m -Title 'Dostęp'
     Add-HTLabel -Parent $row2 -Text 'Odbierz po (dni, 0 - nie):' | Out-Null
     $m.C.Days = Add-HTNumeric -Parent $row2 -Value 1 -Minimum 0 -Maximum 365 -Width 60
     Add-HTButton -Parent $row2 -Module $m -Text 'Nadaj mi dostęp' -Icon 'E8FA' -Create -NoRowMenu -ToolTip 'Rola administratora OneDrive zaznaczonych kont dla Twojego konta (centrum administracyjne SharePoint, rola SharePoint Administrator); odebranie - zadanie zaplanowane' -OnClick { param($m) Invoke-HTOneDriveSelfAccess -Module $m } | Out-Null
     Add-HTButton -Parent $row2 -Module $m -Text 'Otwórz OneDrive' -Icon 'E8A7' -OnClick {
         param($m)
-        foreach ($t in @(Get-HTTargets -Module $m | Select-Object -First 3)) { try { Start-Process (Get-HTOneDriveSiteUrl -UserId $t.Id) } catch { Show-HTError "OneDrive $(Get-HTM365Label $t)" (ConvertTo-HTOneDriveErrorText -Message $_.Exception.Message) } }
+        foreach ($t in @(Get-HTTargets -Module $m | Select-Object -First 3)) { try { Start-Process (Get-HTOneDriveSiteUrl -UserId $t.Id -UserPrincipalName ([string]$t.UserPrincipalName) -AllowGuess) } catch { Show-HTError "OneDrive $(Get-HTM365Label $t)" $_ } }
     } | Out-Null
-    $m.ResultHint = 'Wiersze w kolejności drzewa; dwuklik - folder albo plik w przeglądarce'
+    $m.ResultHint = 'Wiersze w kolejności drzewa; dwuklik - folder albo plik w przeglądarce; «Drzewo» - widok drzewa i tekst .txt'
     $m.RowDoubleClick = {
         param($m, $row)
         $url = [string](Get-HTObjectValue $row 'Adres')
@@ -1702,6 +1943,14 @@ Register-HTModule -Workspace 'M365' -Category 'Konto' -Key 'm365.odtree' -Title 
         param($m, $rows)
         $links = @($rows | Where-Object { $_.Adres } | ForEach-Object { $_.Adres })
         if ($links) { Set-HTClipboard ($links -join "`r`n"); Show-HTToast "Skopiowano linków: $($links.Count)." 'ok' }
+    }
+    Add-HTRowAction -Module $m -Text 'Pokaż drzewo zaznaczonych' -Icon 'E8FD' -Action { param($m, $rows) Show-HTOneDriveTree -Module $m -Rows @($rows) }
+    Add-HTRowAction -Module $m -Text 'Kopiuj jako drzewo (tekst)' -Icon 'E8C8' -Action {
+        param($m, $rows)
+        $text = ConvertTo-HTFolderTreeText -Rows @($rows) -Details
+        if (-not $text) { return }
+        Set-HTClipboard $text
+        Show-HTToast 'Skopiowano drzewo tekstowe (├── └──) - zaznacz wszystkie wiersze (Ctrl+A), aby skopiować całe drzewo.' 'ok' 5
     }
     Add-HTRowAction -Module $m -Text 'Kopiuj jako strukturę folderów' -Icon 'E8B7' -Action {
         param($m, $rows)

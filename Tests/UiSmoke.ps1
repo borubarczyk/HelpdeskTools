@@ -214,6 +214,36 @@ try {
 }
 catch { $failures.Add("Dodatkowe kolumny: $($_.Exception.Message)") }
 
+# Drzewo OneDrive: okno z wierszy struktury - węzeł OneDrive, poziomy tworzone przy rozwinięciu, doczytywanie, tekst ├── └──
+try {
+    $odRows = @(
+        [PSCustomObject]@{ Ścieżka = '/'; Nazwa = 'OneDrive (test)'; Typ = 'Folder'; Rozmiar = '3,0 KB'; Podfoldery = 2; Pliki = 0; Elementy = 2; __driveId = 'd'; __itemId = 'root' }
+        [PSCustomObject]@{ Ścieżka = '/A'; Nazwa = 'A'; Typ = 'Folder'; Rozmiar = '2,0 KB'; Podfoldery = 1; Pliki = 0; Elementy = 1; __driveId = 'd'; __itemId = 'a' }
+        [PSCustomObject]@{ Ścieżka = '/A/B'; Nazwa = 'B'; Typ = 'Folder'; Rozmiar = '2,0 KB'; Podfoldery = $null; Pliki = $null; Elementy = 4; __driveId = 'd'; __itemId = 'b' }
+        [PSCustomObject]@{ Ścieżka = '/C'; Nazwa = 'C'; Typ = 'Folder'; Rozmiar = '1,0 KB'; Podfoldery = 0; Pliki = 0; Elementy = 0; __driveId = 'd'; __itemId = 'c' }
+    )
+    $tw = New-HTOneDriveTreeWindow -Rows $odRows
+    $treeCtl = $tw.FindName('odtTree')
+    $odRoot = $treeCtl.Items[0]
+    if ($treeCtl.Items.Count -ne 1 -or $odRoot.Items.Count -ne 2) { $failures.Add("Drzewo OneDrive: węzłów głównych $($treeCtl.Items.Count), pod OneDrive $($odRoot.Items.Count) zamiast 1 i 2.") }
+    else {
+        $odA = $odRoot.Items[0]
+        if ($odA.Items.Count -ne 1 -or [string]$odA.Items[0].Tag -ne '__layout__') { $failures.Add('Drzewo OneDrive: folder z podfolderami nie czeka na rozwinięcie.') }
+        Expand-HTOneDriveTreeNode -Node $odA -Window $tw
+        $odB = $odA.Items[0]
+        if ([string]$odB.Tag.Ścieżka -ne '/A/B' -or [string]$odB.Items[0].Tag -ne '__placeholder__') { $failures.Add('Drzewo OneDrive: folder spoza odczytanych poziomów nie ma doczytywania.') }
+        if ($odRoot.Items[1].Items.Count) { $failures.Add('Drzewo OneDrive: pusty folder ma elementy podrzędne.') }
+        $odText = Get-HTOneDriveTreeWindowText -Window $tw
+        if ($odText -notmatch '(?m)^├── A/' -or $odText -notmatch '(?m)^│   └── B/' -or $odText -notmatch '(?m)^└── C/') { $failures.Add("Drzewo OneDrive: zły tekst drzewa: $odText") }
+        Set-HTOneDriveTreeExpanded -Window $tw -Expanded $true
+        Set-HTOneDriveTreeExpanded -Window $tw -Expanded $false
+        if (-not $odRoot.IsExpanded -or $odA.IsExpanded) { $failures.Add('Drzewo OneDrive: «Zwiń» powinno zostawić rozwinięty tylko węzeł OneDrive.') }
+    }
+    $tw.Close()
+    Write-Host 'Drzewo OneDrive: węzły, rozwijanie, doczytywanie i tekst - OK.'
+}
+catch { $failures.Add("Drzewo OneDrive: $($_.Exception.Message)") }
+
 # Przegląd wszystkich sekcji bez połączeń: moduły usług - pominięte, moduły bez usług - przycisk odczytu naprawdę
 try {
     $sweep = @(Invoke-HTModuleSweep -ExcludeKeys @('sites.connect', 'org.selftest'))
