@@ -1618,4 +1618,97 @@ Register-HTModule -Workspace 'M365' -Category 'Cykl życia' -Key 'm365.onedrive'
         Invoke-HTRowAction -Module $m -Name 'Usunięcie udostępnienia' -Rows $items -Danger -Confirm 'Usunąć zaznaczone linki i udostępnienia? Osoby z linkiem stracą dostęp.' -Label { param($r) "$($r.Element) - $($r.Udostępnienie)" } -Action { param($r) Remove-HTDriveItemPermission -DriveId $r.__driveId -ItemId $r.__itemId -PermissionId $r.__permId; 'Usunięto' }
     }
 }
+
+# Struktura OneDrive: foldery (i pliki) OneDrive zaznaczonych kont; tymczasowy dostęp administratora z odebraniem po N dniach
+function Invoke-HTOneDriveTreeQuery {
+    param([Parameter(Mandatory)][hashtable]$Module)
+    $targets = @(Get-HTTargets -Module $Module)
+    if ($targets.Count -eq 0) { return }
+    if (-not (Assert-HTGraphScopes -Scopes @('Files.Read.All') -Feature 'Struktura OneDrive')) { return }
+    $arguments = @{
+        Users = @($targets | ForEach-Object { @{ Id = [string]$_.Id; Label = (Get-HTM365Label $_) } })
+        Multi = ($targets.Count -gt 1)
+        Depth = (Get-HTNum $Module.C.Depth)
+        Files = (Test-HTChecked $Module.C.Files)
+        Max   = (Get-HTNum $Module.C.Max)
+    }
+    Invoke-HTQuery -Module $Module -Name 'Struktura OneDrive' -Background -Arguments $arguments -ScriptBlock {
+        param($a)
+        foreach ($u in $a.Users) {
+            try { Get-HTOneDriveStructure -UserId $u.Id -Label $(if ($a.Multi) { $u.Label } else { '' }) -Depth $a.Depth -IncludeFiles:$a.Files -MaxItems $a.Max }
+            catch {
+                Write-Log -Message "Struktura OneDrive $($u.Label): $($_.Exception.Message)" -Type 'Warn'
+                [PSCustomObject][ordered]@{ Konto = $u.Label; Typ = 'Błąd'; Uwagi = $_.Exception.Message; __flag = 'crit' }
+            }
+        }
+    } | Out-Null
+}
+
+function Invoke-HTOneDriveSelfAccess {
+    # Rola administratora OneDrive zaznaczonych kont dla zalogowanego administratora (odczyt struktury i plików)
+    param([Parameter(Mandatory)][hashtable]$Module)
+    $targets = @(Get-HTChangeTargets -Module $Module)
+    if ($targets.Count -eq 0) { return }
+    if (-not (Assert-HTWriteAllowed -Operation 'Dostęp do OneDrive')) { return }
+    $me = ''
+    try { $me = [string](Get-MgContext).Account } catch { Write-Verbose $_ }
+    if (-not $me) { Show-HTWarning 'Nie ustalono zalogowanego konta Microsoft 365 - połącz ponownie z Microsoft 365.' -Title 'Dostęp do OneDrive'; return }
+    $days = Get-HTNum $Module.C.Days
+    $summary = @(
+        "Administrator OneDrive: $me (zalogowane konto)"
+        "Odebranie dostępu: $(if ($days -gt 0) { "za $days dni - zadanie zaplanowane (wykonuje je program, gdy jest uruchomiony)" } else { 'nie - ręcznie (Zadania › Zadania zaplanowane)' })"
+        'Dostęp do treści cudzego OneDrive - tylko z uzasadnionego powodu (np. przejęcie plików, zgłoszenie użytkownika).'
+    )
+    if (-not (Confirm-HTChange -Name 'Dostęp do OneDrive' -Labels @($targets | ForEach-Object { Get-HTM365Label $_ }) -Summary $summary -Confirm 'Nadać Ci rolę administratora OneDrive zaznaczonych kont? Wymaga roli SharePoint Administrator.')) { return }
+    try { $admin = Connect-HTPnPReturn -Url (Get-HTSharePointAdminUrl) }
+    catch { Show-HTError 'Nie połączono z centrum administracyjnym SharePoint.' $_; return }
+    Invoke-HTTargetAction -Module $Module -Name 'Dostęp do OneDrive' -NoConfirm -Targets $targets -Label { param($t) Get-HTM365Label $t } -Action {
+        param($t)
+        # Własny OneDrive: dostęp już jest, a odebranie roli usunęłoby administratora własnego OneDrive
+        if ([string]$t.UserPrincipalName -ieq $me) { throw 'to Twoje konto - masz już dostęp do swojego OneDrive' }
+        $site = Grant-HTOneDriveAccess -UserId $t.Id -GrantTo @($me) -AdminConnection $admin
+        if ($days -gt 0) { [void](New-HTScheduledJob -Type 'RevokeOneDriveAccess' -RunAt (Get-Date).AddDays($days) -Object (Get-HTM365Label $t) -Description "Odebranie dostępu $me do OneDrive" -Data @{ SiteUrl = $site; Users = @($me) }) }
+        @{ Szczegóły = "$me - administrator OneDrive$(if ($days -gt 0) { ", odebranie: $((Get-Date).AddDays($days).ToString('yyyy-MM-dd HH:mm'))" })"; OneDrive = $site }
+    }
+    Show-HTToast 'Dostęp nadany. Odczyt struktury może przez kilka minut jeszcze zwracać brak dostępu - wtedy pobierz ją ponownie.' 'info' 8
+}
+
+Register-HTModule -Workspace 'M365' -Category 'Konto' -Key 'm365.odtree' -Title 'Struktura OneDrive' -Icon 'E8B7' -Service 'Graph' `
+    -Description 'Foldery OneDrive zaznaczonych kont (opcjonalnie także pliki): ścieżka, poziom, liczba podfolderów i plików, rozmiar zawartości, ostatnia zmiana i udostępnienie - z filtrami, eksportem i kopiowaniem jako struktura folderów do SharePoint. Cudzy OneDrive wymaga dostępu: «Nadaj mi dostęp» nadaje rolę administratora tego OneDrive z odebraniem po N dniach.' -Build {
+    param($m)
+    $row = Add-HTToolbarRow -Module $m -Title 'Zakres'
+    Add-HTLabel -Parent $row -Text 'Poziomy folderów (0 - wszystkie):' | Out-Null
+    $m.C.Depth = Add-HTNumeric -Parent $row -Value 3 -Minimum 0 -Maximum 50 -Width 60
+    $m.C.Files = Add-HTCheckBox -Parent $row -Text 'Także pliki'
+    Add-HTLabel -Parent $row -Text 'Limit elementów:' | Out-Null
+    $m.C.Max = Add-HTNumeric -Parent $row -Value 50000 -Minimum 100 -Maximum 5000000 -Width 90
+    Add-HTButton -Parent $row -Module $m -Text 'Pokaż strukturę' -Icon 'E8B7' -Primary -ToolTip 'Odczyt przez Microsoft Graph (Files.Read.All); duże OneDrive - mniej poziomów albo niższy limit' -OnClick { param($m) Invoke-HTOneDriveTreeQuery -Module $m } | Out-Null
+    $row2 = Add-HTToolbarRow -Module $m -Title 'Dostęp'
+    Add-HTLabel -Parent $row2 -Text 'Odbierz po (dni, 0 - nie):' | Out-Null
+    $m.C.Days = Add-HTNumeric -Parent $row2 -Value 1 -Minimum 0 -Maximum 365 -Width 60
+    Add-HTButton -Parent $row2 -Module $m -Text 'Nadaj mi dostęp' -Icon 'E8FA' -Create -NoRowMenu -ToolTip 'Rola administratora OneDrive zaznaczonych kont dla Twojego konta (centrum administracyjne SharePoint, rola SharePoint Administrator); odebranie - zadanie zaplanowane' -OnClick { param($m) Invoke-HTOneDriveSelfAccess -Module $m } | Out-Null
+    Add-HTButton -Parent $row2 -Module $m -Text 'Otwórz OneDrive' -Icon 'E8A7' -OnClick {
+        param($m)
+        foreach ($t in @(Get-HTTargets -Module $m | Select-Object -First 3)) { try { Start-Process (Get-HTOneDriveSiteUrl -UserId $t.Id) } catch { Show-HTError "OneDrive $(Get-HTM365Label $t)" (ConvertTo-HTOneDriveErrorText -Message $_.Exception.Message) } }
+    } | Out-Null
+    $m.ResultHint = 'Wiersze w kolejności drzewa; dwuklik - folder albo plik w przeglądarce'
+    $m.RowDoubleClick = {
+        param($m, $row)
+        $url = [string](Get-HTObjectValue $row 'Adres')
+        if ($url) { Start-Process $url }
+    }
+    Add-HTRowAction -Module $m -Text 'Otwórz w przeglądarce' -Icon 'E8A7' -Action { param($m, $rows) foreach ($r in @($rows | Where-Object { $_.Adres } | Select-Object -First 5)) { Start-Process $r.Adres } }
+    Add-HTRowAction -Module $m -Text 'Kopiuj link' -Icon 'E71B' -Action {
+        param($m, $rows)
+        $links = @($rows | Where-Object { $_.Adres } | ForEach-Object { $_.Adres })
+        if ($links) { Set-HTClipboard ($links -join "`r`n"); Show-HTToast "Skopiowano linków: $($links.Count)." 'ok' }
+    }
+    Add-HTRowAction -Module $m -Text 'Kopiuj jako strukturę folderów' -Icon 'E8B7' -Action {
+        param($m, $rows)
+        $text = ConvertTo-HTFolderStructureText -Rows @($rows)
+        if (-not $text) { Show-HTWarning 'Zaznacz wiersze folderów (np. Ctrl+A - wszystkie).' -Title 'Struktura folderów'; return }
+        Set-HTClipboard $text
+        Show-HTToast "Skopiowano folderów: $(@($text -split "`r`n").Count) - wklej w SharePoint › Struktura folderów (masowo), aby utworzyć tę strukturę w bibliotece." 'ok' 6
+    }
+}
 #endregion

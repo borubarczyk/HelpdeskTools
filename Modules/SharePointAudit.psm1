@@ -176,6 +176,152 @@ function Revoke-HTOneDriveAccess {
 }
 #endregion
 
+#region Struktura OneDrive użytkownika (Microsoft Graph)
+function ConvertTo-HTOneDriveErrorText {
+    # Czytelny opis błędu odczytu OneDrive innego konta (brak OneDrive, brak dostępu administratora)
+    param ([AllowNull()][AllowEmptyString()][string]$Message)
+    $text = [string]$Message
+    if ($text -match '(?i)mysite not found|user''?s mysite|ResourceNotFound') {
+        return "Konto nie ma jeszcze OneDrive (nie otworzyło go ani razu albo nie ma licencji z OneDrive). ($text)"
+    }
+    if ($text -match '(?i)accessDenied|access denied|forbidden|\b403\b|itemNotFound|\b404\b') {
+        return "Brak dostępu do OneDrive tego konta - administrator nie widzi cudzego OneDrive bez roli administratora tej witryny. «Nadaj mi dostęp» w tym module nadaje ją tymczasowo (rola SharePoint Administrator); po kilku minutach pobierz strukturę ponownie. ($text)"
+    }
+    return $text
+}
+
+function Get-HTTreeOrder {
+    <#
+        Elementy w kolejności drzewa ścieżek «/A/B»: zawartość folderu zaraz po nim. Porównanie porządkowe bez
+        rozróżniania wielkości liter, separator ścieżki przed wszystkimi znakami (porównanie zależne od kultury
+        pomija znaki sterujące). -Path { param($i) } zwraca ścieżkę elementu.
+    #>
+    param ([AllowEmptyCollection()][object[]]$Items = @(), [Parameter(Mandatory)][scriptblock]$Path)
+    $keyed = New-Object System.Collections.Generic.List[object]
+    foreach ($i in @($Items)) { $keyed.Add([PSCustomObject]@{ Key = ([string](& $Path $i)).Replace('/', [string][char]1).ToUpperInvariant(); Item = $i }) }
+    $keyed.Sort([System.Comparison[object]] { param($x, $y) [string]::CompareOrdinal($x.Key, $y.Key) })
+    return @($keyed | ForEach-Object { $_.Item })
+}
+
+function Get-HTOneDriveStructure {
+    <#
+        Struktura OneDrive konta (Files.Read.All, dostęp do tego OneDrive): wiersz = folder (z -IncludeFiles także plik)
+        ze ścieżką, poziomem, liczbą podfolderów i plików bezpośrednio w nim, liczbą elementów, rozmiarem całej
+        zawartości, ostatnią zmianą i udostępnieniem. Pierwszy wiersz (poziom 0) - cały OneDrive z zajętym miejscem.
+        -Depth: liczba poziomów folderów (0 - wszystkie); foldery jednego poziomu pobierane zbiorczo ($batch po 20).
+        -MaxItems: limit przejrzanych elementów (duże OneDrive) - po przekroczeniu ostatni wiersz to ostrzeżenie.
+        Wiersze w kolejności drzewa. -Label: kolumna «Konto» (kilka kont naraz).
+    #>
+    param (
+        [Parameter(Mandatory)][string]$UserId,
+        [string]$Label = '',
+        [ValidateRange(0, 50)][int]$Depth = 3,
+        [switch]$IncludeFiles,
+        [ValidateRange(1, 5000000)][int]$MaxItems = 50000
+    )
+    $select = 'id,name,size,folder,file,lastModifiedDateTime,lastModifiedBy,webUrl,shared'
+    try {
+        $drive = Invoke-HTGraphRequest -Uri "users/$UserId/drive?`$select=id,webUrl,quota"
+        $root = Invoke-HTGraphRequest -Uri "drives/$($drive.id)/root?`$select=$select"
+    }
+    catch { throw (ConvertTo-HTOneDriveErrorText -Message $_.Exception.Message) }
+    $rootEntry = @{ Item = $root; Path = '/'; Level = 0; Folders = $null; Files = $null; Error = '' }
+    $entries = New-Object System.Collections.Generic.List[object]
+    $entries.Add($rootEntry)
+    $current = @($rootEntry)
+    $limit = if ($Depth -le 0) { [int]::MaxValue } else { $Depth }
+    $seen = 0
+    $truncated = $false
+    for ($level = 0; $current.Count -and $level -lt $limit -and -not $truncated; $level++) {
+        $next = New-Object System.Collections.Generic.List[object]
+        $toFetch = New-Object System.Collections.Generic.List[object]
+        foreach ($e in $current) {
+            if ([int]$e.Item.folder.childCount -gt 0) { $toFetch.Add($e) } else { $e.Folders = 0; $e.Files = 0 }
+        }
+        $requests = @($toFetch | ForEach-Object { @{ Id = [string]$_.Item.id; Url = "drives/$($drive.id)/items/$($_.Item.id)/children?`$select=$select" } })
+        $batch = if ($requests.Count) { Invoke-HTGraphBatch -Requests $requests -All } else { @{} }
+        foreach ($e in $toFetch) {
+            $r = $batch[[string]$e.Item.id]
+            if (-not $r -or [int]$r.Status -ge 300) {
+                $detail = if ($r -and $r.Body.error) { "$($r.Body.error.code): $($r.Body.error.message)" } else { "HTTP $(if ($r) { $r.Status } else { '?' })" }
+                $e.Error = "Zawartość folderu: $(ConvertTo-HTOneDriveErrorText -Message $detail)"
+                continue
+            }
+            $children = @($r.Body.value | Where-Object { $_ })
+            $e.Folders = @($children | Where-Object { $_.folder }).Count
+            $e.Files = $children.Count - $e.Folders
+            foreach ($c in $children) {
+                $seen++
+                if ($seen -gt $MaxItems) { $truncated = $true; break }
+                $child = @{ Item = $c; Path = "$($e.Path.TrimEnd('/'))/$($c.name)"; Level = $level + 1; Folders = $null; Files = $null; Error = '' }
+                if ($c.folder) { $entries.Add($child); $next.Add($child) }
+                elseif ($IncludeFiles) { $entries.Add($child) }
+            }
+            if ($truncated) { break }
+        }
+        Write-Progress -Activity 'Struktura OneDrive' -Status "poziom $($level + 1), folderów: $(@($entries | Where-Object { $_.Item.folder }).Count)" -PercentComplete -1
+        $current = $next.ToArray()
+    }
+    Write-Progress -Activity 'Struktura OneDrive' -Completed
+    $sorted = @(Get-HTTreeOrder -Items $entries.ToArray() -Path { param($e) $e.Path })
+    $rows = foreach ($e in $sorted) {
+        $i = $e.Item
+        $isFolder = [bool]$i.folder
+        $row = [ordered]@{}
+        if ($Label) { $row.Konto = $Label }
+        $row.Ścieżka = $e.Path
+        $row.Nazwa = if ($e.Level -eq 0) { "OneDrive (zajęte $(Format-HTBytes ([long]$drive.quota.used)) z $(Format-HTBytes ([long]$drive.quota.total)))" } else { [string]$i.name }
+        $row.Poziom = $e.Level
+        $row.Typ = if ($isFolder) { 'Folder' } else { 'Plik' }
+        $row.Podfoldery = if ($isFolder) { $e.Folders } else { $null }
+        $row.Pliki = if ($isFolder) { $e.Files } else { $null }
+        $row.Elementy = if ($isFolder) { [int]$i.folder.childCount } else { $null }
+        $row.Rozmiar = Format-HTBytes ([long]$i.size)
+        $row.'Rozmiar (B)' = [long]$i.size
+        $row.Zmodyfikowano = $i.lastModifiedDateTime
+        $row.Zmodyfikował = [string]$i.lastModifiedBy.user.displayName
+        $row.Udostępniony = if ($i.shared) { 'Tak' } else { '' }
+        $row.Uwagi = $e.Error
+        $row.Adres = [string]$i.webUrl
+        $row.__driveId = [string]$drive.id
+        $row.__itemId = [string]$i.id
+        $row.__flag = if ($e.Error) { 'warn' } elseif (-not $isFolder) { 'muted' } else { '' }
+        [PSCustomObject]$row
+    }
+    $rows = @($rows)
+    if ($truncated) {
+        Write-Log -Message "Struktura OneDrive $($Label): przejrzano $MaxItems elementów (limit) - wynik niepełny." -Type 'Warn'
+        $warn = [ordered]@{}
+        if ($Label) { $warn.Konto = $Label }
+        $warn.Ścieżka = ''
+        $warn.Nazwa = "Przerwano po $MaxItems elementach - zwiększ limit albo zmniejsz liczbę poziomów"
+        $warn.Typ = 'Uwaga'
+        $warn.__flag = 'warn'
+        $rows += [PSCustomObject]$warn
+    }
+    return $rows
+}
+
+function ConvertTo-HTFolderStructureText {
+    <#
+        Foldery z wierszy struktury (Ścieżka, Typ) jako tekst składni «Struktura folderów (masowo)» - 4 spacje wcięcia
+        na poziom, poziom = liczba wybranych folderów nadrzędnych. Bez wiersza całego OneDrive i bez plików.
+    #>
+    param ([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows)
+    $paths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($r in @($Rows)) {
+        if ($r -and [string]$r.Typ -eq 'Folder' -and ([string]$r.Ścieżka).Trim('/')) { [void]$paths.Add('/' + ([string]$r.Ścieżka).Trim('/')) }
+    }
+    $lines = foreach ($path in @(Get-HTTreeOrder -Items @($paths) -Path { param($p) $p })) {
+        $parts = @($path.Trim('/') -split '/')
+        $level = 0
+        for ($n = 1; $n -lt $parts.Count; $n++) { if ($paths.Contains('/' + (($parts[0..($n - 1)]) -join '/'))) { $level++ } }
+        (' ' * (4 * $level)) + $parts[-1]
+    }
+    return (@($lines) -join "`r`n")
+}
+#endregion
+
 #region Wersje plików (PnP)
 function Get-HTFileVersionUsage {
     <#
