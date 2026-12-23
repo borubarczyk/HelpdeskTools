@@ -134,13 +134,70 @@ function Get-HTSharePointAdminUrl {
     throw "Nie ustalono adresu centrum administracyjnego SharePoint z $($root.webUrl)."
 }
 
+function Get-HTOneDriveHostUrl {
+    # Adres witryn OneDrive tenantu (https://<tenant>-my.sharepoint.com) z witryny głównej
+    $root = Invoke-HTGraphRequest -Uri 'sites/root?$select=webUrl'
+    if ("$($root.webUrl)" -match '^https://([^./]+)\.sharepoint\.(com|us|de|cn)') { return "https://$($Matches[1])-my.sharepoint.$($Matches[2])" }
+    throw "Nie ustalono adresu OneDrive tenantu z $($root.webUrl)."
+}
+
+function ConvertTo-HTOneDrivePersonalPath {
+    # Część adresu OneDrive z UPN, jak tworzy ją SharePoint: małe litery, kropka, @ i inne znaki - «_» (jan.nowak@firma.pl -> jan_nowak_firma_pl)
+    param ([Parameter(Mandatory)][string]$UserPrincipalName)
+    return ($UserPrincipalName.Trim().ToLowerInvariant() -replace '[^a-z0-9\-]', '_')
+}
+
+function Get-HTProfileValue {
+    # Wartość z wyniku Get-PnPUserProfileProperty (słownik, obiekt albo pary klucz-wartość - zależnie od wersji PnP)
+    param ([AllowNull()][object]$Data, [Parameter(Mandatory)][string]$Name)
+    foreach ($p in @($Data)) {
+        if ($null -eq $p) { continue }
+        if ($p -is [System.Collections.IDictionary]) { foreach ($k in @($p.Keys)) { if ([string]$k -eq $Name) { return [string]$p[$k] } }; continue }
+        if ($p.PSObject.Properties.Name -contains 'Key' -and [string]$p.Key -eq $Name) { return [string]$p.Value }
+        if ($p.PSObject.Properties.Name -contains $Name) { return [string]$p.$Name }
+    }
+    return ''
+}
+
 function Get-HTOneDriveSiteUrl {
-    # Adres witryny OneDrive użytkownika (https://<tenant>-my.sharepoint.com/personal/<login>)
-    param ([Parameter(Mandatory)][string]$UserId)
-    $drive = Invoke-HTGraphRequest -Uri "users/$UserId/drive?`$select=webUrl"
-    $url = [string]$drive.webUrl
-    if ($url -match '^(https://[^/]+/personal/[^/]+)') { return $Matches[1] }
-    throw "Nie ustalono adresu OneDrive ($url) - użytkownik nie ma OneDrive albo nie zalogował się do niego."
+    <#
+        Adres witryny OneDrive konta (https://<tenant>-my.sharepoint.com/personal/<login>). Kolejno: Microsoft Graph
+        (dysk konta - odpowiada tylko z dostępem do tego OneDrive), z -AdminConnection (centrum administracyjne
+        SharePoint - bez dostępu do treści): profil użytkownika (PersonalUrl) i witryny OneDrive tenantu z tym
+        właścicielem; -AllowGuess - typowy adres z UPN (np. otwarcie w przeglądarce bez połączenia administratora).
+    #>
+    param ([Parameter(Mandatory)][string]$UserId, [string]$UserPrincipalName = '', $AdminConnection = $null, [switch]$AllowGuess)
+    $problems = New-Object System.Collections.Generic.List[string]
+    try {
+        $drive = Invoke-HTGraphRequest -Uri "users/$UserId/drive?`$select=webUrl"
+        if ([string]$drive.webUrl -match '^(https://[^/]+/personal/[^/]+)') { return $Matches[1] }
+        $problems.Add("Microsoft Graph: adres $($drive.webUrl)")
+    }
+    catch { $problems.Add("Microsoft Graph: $($_.Exception.Message)") }
+    if (-not $UserPrincipalName) {
+        try { $UserPrincipalName = [string](Invoke-HTGraphRequest -Uri "users/$UserId`?`$select=userPrincipalName").userPrincipalName }
+        catch { $problems.Add("konto: $($_.Exception.Message)") }
+    }
+    if ($AdminConnection -and $UserPrincipalName) {
+        try {
+            $url = Get-HTProfileValue -Data (Get-PnPUserProfileProperty -Account $UserPrincipalName -Connection $AdminConnection -ErrorAction Stop) -Name 'PersonalUrl'
+            if ($url -match '^(https://[^/]+/personal/[^/]+)') { return $Matches[1] }
+            $problems.Add("profil użytkownika: brak adresu OneDrive$(if ($url) { " ($url)" })")
+        }
+        catch { $problems.Add("profil użytkownika: $($_.Exception.Message)") }
+        try {
+            $owner = $UserPrincipalName.Replace("'", "''")
+            $site = @(Get-PnPTenantSite -IncludeOneDriveSites -Filter "Owner -eq '$owner'" -Connection $AdminConnection -ErrorAction Stop | Where-Object { [string]$_.Url -match '/personal/' })[0]
+            if ($site) { return ([string]$site.Url).TrimEnd('/') }
+            $problems.Add('witryny OneDrive: brak witryny z tym właścicielem')
+        }
+        catch { $problems.Add("witryny OneDrive: $($_.Exception.Message)") }
+    }
+    if ($AllowGuess -and $UserPrincipalName) {
+        try { return "$(Get-HTOneDriveHostUrl)/personal/$(ConvertTo-HTOneDrivePersonalPath -UserPrincipalName $UserPrincipalName)" }
+        catch { $problems.Add("adres typowy: $($_.Exception.Message)") }
+    }
+    throw "Nie ustalono adresu OneDrive $UserPrincipalName - konto nie ma OneDrive (powstaje przy pierwszym otwarciu, z licencją obejmującą OneDrive) albo brak roli SharePoint Administrator. Szczegóły: $($problems -join '; ')"
 }
 
 function Connect-HTPnPReturn {
@@ -161,9 +218,10 @@ function Grant-HTOneDriveAccess {
         Nadanie dostępu do OneDrive użytkownika (administrator kolekcji witryn) - np. przełożonemu przed usunięciem konta.
         Wymaga roli SharePoint Administrator i aplikacji PnP. Zwraca adres OneDrive.
     #>
-    param ([Parameter(Mandatory)][string]$UserId, [Parameter(Mandatory)][string[]]$GrantTo, $AdminConnection = $null)
-    $site = Get-HTOneDriveSiteUrl -UserId $UserId
+    param ([Parameter(Mandatory)][string]$UserId, [string]$UserPrincipalName = '', [Parameter(Mandatory)][string[]]$GrantTo, $AdminConnection = $null)
+    # Adres OneDrive przez centrum administracyjne - Microsoft Graph odmawia (403), dopóki nie ma dostępu do tego OneDrive
     if (-not $AdminConnection) { $AdminConnection = Connect-HTPnPReturn -Url (Get-HTSharePointAdminUrl) }
+    $site = Get-HTOneDriveSiteUrl -UserId $UserId -UserPrincipalName $UserPrincipalName -AdminConnection $AdminConnection
     Set-PnPTenantSite -Url $site -Owners @($GrantTo) -Connection $AdminConnection -ErrorAction Stop
     return $site
 }

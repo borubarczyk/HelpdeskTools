@@ -2,6 +2,9 @@
     . (Join-Path $PSScriptRoot "TestHelpers.ps1")
     New-HTTestStub -Name "Invoke-MgGraphRequest" -Parameters "Uri", "Method", "Body", "Headers", "OutputType", "ContentType"
     New-HTTestStub -Name "Get-MgContext"
+    New-HTTestStub -Name "Get-PnPUserProfileProperty" -Parameters "Account", "Connection"
+    New-HTTestStub -Name "Get-PnPTenantSite" -Parameters "Filter", "Connection" -Switches "IncludeOneDriveSites"
+    New-HTTestStub -Name "Set-PnPTenantSite" -Parameters "Url", "Owners", "Connection"
     Import-HTTestModule -Name "Utils", "ModulesConnection", "SharePointAudit"
     Initialize-HTTestEnvironment -Root $TestDrive
 
@@ -137,5 +140,56 @@ Describe "Kolejność drzewa i kopiowanie jako struktura folderów" {
             [PSCustomObject]@{ Ścieżka = '/Projekty/Klient/Umowy'; Typ = 'Folder' }
         )
         ConvertTo-HTFolderStructureText -Rows $rows | Should -Be ("Dokumenty`r`n    2026`r`nUmowy")
+    }
+}
+
+Describe "Adres OneDrive i nadanie dostępu bez dostępu do treści" {
+    BeforeEach {
+        # Microsoft Graph odmawia odczytu cudzego dysku (403), konto i witryna główna są dostępne
+        Mock -ModuleName SharePointAudit Invoke-HTGraphRequest {
+            if ($Uri -like 'users/*/drive*') { throw [System.InvalidOperationException]::new('Response status code does not indicate success: Forbidden (Forbidden). accessDenied: Access denied') }
+            if ($Uri -like 'users/*') { return [PSCustomObject]@{ userPrincipalName = 'Jan.Nowak@firma.onmicrosoft.com' } }
+            if ($Uri -like 'sites/root*') { return [PSCustomObject]@{ webUrl = 'https://firma.sharepoint.com' } }
+            throw "Nieoczekiwane zapytanie: $Uri"
+        }
+        # PnP 3.x: jeden obiekt SortedDictionary z właściwościami profilu
+        Mock -ModuleName SharePointAudit Get-PnPUserProfileProperty {
+            $d = New-Object 'System.Collections.Generic.SortedDictionary[string, object]'
+            $d['AccountName'] = 'i:0#.f|membership|jan.nowak@firma.onmicrosoft.com'
+            $d['PersonalUrl'] = 'https://firma-my.sharepoint.com/personal/jan_nowak_firma_onmicrosoft_com/'
+            , $d
+        }
+        Mock -ModuleName SharePointAudit Get-PnPTenantSite { }
+        Mock -ModuleName SharePointAudit Set-PnPTenantSite { }
+    }
+
+    It "bez dostępu przez Graph bierze adres z profilu użytkownika (centrum administracyjne)" {
+        Get-HTOneDriveSiteUrl -UserId 'u1' -UserPrincipalName 'jan.nowak@firma.onmicrosoft.com' -AdminConnection 'admin' | Should -Be 'https://firma-my.sharepoint.com/personal/jan_nowak_firma_onmicrosoft_com'
+        Should -Invoke -ModuleName SharePointAudit Get-PnPUserProfileProperty -Times 1 -ParameterFilter { $Account -eq 'jan.nowak@firma.onmicrosoft.com' -and $Connection -eq 'admin' }
+    }
+
+    It "profil bez OneDrive - szuka witryny OneDrive z tym właścicielem; UPN z Graph, gdy nie podano" {
+        Mock -ModuleName SharePointAudit Get-PnPUserProfileProperty { @{ PersonalUrl = 'https://firma-my.sharepoint.com/person.aspx?user=jan' } }
+        Mock -ModuleName SharePointAudit Get-PnPTenantSite { [PSCustomObject]@{ Url = 'https://firma-my.sharepoint.com/personal/jan_nowak_firma_onmicrosoft_com/' } }
+        Get-HTOneDriveSiteUrl -UserId 'u1' -AdminConnection 'admin' | Should -Be 'https://firma-my.sharepoint.com/personal/jan_nowak_firma_onmicrosoft_com'
+        Should -Invoke -ModuleName SharePointAudit Get-PnPTenantSite -Times 1 -ParameterFilter { $IncludeOneDriveSites -and $Filter -eq "Owner -eq 'Jan.Nowak@firma.onmicrosoft.com'" }
+    }
+
+    It "bez połączenia administratora: typowy adres z UPN tylko z -AllowGuess, inaczej czytelny błąd" {
+        Get-HTOneDriveSiteUrl -UserId 'u1' -UserPrincipalName 'Jan.Nowak@firma.onmicrosoft.com' -AllowGuess | Should -Be 'https://firma-my.sharepoint.com/personal/jan_nowak_firma_onmicrosoft_com'
+        { Get-HTOneDriveSiteUrl -UserId 'u1' -UserPrincipalName 'jan.nowak@firma.onmicrosoft.com' } | Should -Throw -ExpectedMessage '*Nie ustalono adresu OneDrive*accessDenied*'
+        Should -Invoke -ModuleName SharePointAudit Get-PnPUserProfileProperty -Times 0
+    }
+
+    It "nadanie dostępu nie wymaga dostępu przez Graph - rola administratora na adresie z profilu" {
+        Grant-HTOneDriveAccess -UserId 'u1' -UserPrincipalName 'jan.nowak@firma.onmicrosoft.com' -GrantTo @('admin@firma.onmicrosoft.com') -AdminConnection 'admin' | Should -Be 'https://firma-my.sharepoint.com/personal/jan_nowak_firma_onmicrosoft_com'
+        Should -Invoke -ModuleName SharePointAudit Set-PnPTenantSite -Times 1 -ParameterFilter { $Url -eq 'https://firma-my.sharepoint.com/personal/jan_nowak_firma_onmicrosoft_com' -and @($Owners) -contains 'admin@firma.onmicrosoft.com' -and $Connection -eq 'admin' }
+    }
+
+    It "wartość profilu z różnych wersji PnP: słownik, obiekt, pary klucz-wartość" {
+        Get-HTProfileValue -Data @{ PersonalUrl = 'a' } -Name 'PersonalUrl' | Should -Be 'a'
+        Get-HTProfileValue -Data ([PSCustomObject]@{ PersonalUrl = 'b' }) -Name 'PersonalUrl' | Should -Be 'b'
+        Get-HTProfileValue -Data @([PSCustomObject]@{ Key = 'Email'; Value = 'x' }, [PSCustomObject]@{ Key = 'PersonalUrl'; Value = 'c' }) -Name 'PersonalUrl' | Should -Be 'c'
+        Get-HTProfileValue -Data $null -Name 'PersonalUrl' | Should -Be ''
     }
 }

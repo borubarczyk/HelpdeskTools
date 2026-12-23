@@ -840,7 +840,7 @@ Register-HTModule -Workspace 'M365' -Category 'Cykl życia' -Key 'm365.offboardi
                     & $run 'Dostęp przełożonego do OneDrive' {
                         $mgr = Get-HTM365UserManager -Id $t.Id
                         if (-not $mgr) { throw 'konto nie ma przełożonego (ustaw go w module «Przełożony»)' }
-                        $site = Grant-HTOneDriveAccess -UserId $t.Id -GrantTo @($mgr.userPrincipalName) -AdminConnection $adminConnection
+                        $site = Grant-HTOneDriveAccess -UserId $t.Id -UserPrincipalName ([string]$t.UserPrincipalName) -GrantTo @($mgr.userPrincipalName) -AdminConnection $adminConnection
                         "$($mgr.userPrincipalName) - $site"
                     }
                 }
@@ -1586,14 +1586,14 @@ Register-HTModule -Workspace 'M365' -Category 'Cykl życia' -Key 'm365.onedrive'
                 if (-not $mgr) { throw 'brak przełożonego - wpisz UPN osoby' }
                 $who = $mgr.userPrincipalName
             }
-            $site = Grant-HTOneDriveAccess -UserId $t.Id -GrantTo @($who) -AdminConnection $admin
+            $site = Grant-HTOneDriveAccess -UserId $t.Id -UserPrincipalName ([string]$t.UserPrincipalName) -GrantTo @($who) -AdminConnection $admin
             if ($days -gt 0) { [void](New-HTScheduledJob -Type 'RevokeOneDriveAccess' -RunAt (Get-Date).AddDays($days) -Object (Get-HTM365Label $t) -Description "Odebranie dostępu $who do OneDrive" -Data @{ SiteUrl = $site; Users = @($who) }) }
             @{ Szczegóły = "$who - administrator OneDrive$(if ($days -gt 0) { ", odebranie: $((Get-Date).AddDays($days).ToString('yyyy-MM-dd'))" })"; OneDrive = $site }
         }
     } | Out-Null
     Add-HTButton -Parent $row -Module $m -Text 'Otwórz OneDrive' -Icon 'E8A7' -OnClick {
         param($m)
-        foreach ($t in @(Get-HTTargets -Module $m | Select-Object -First 3)) { try { Start-Process (Get-HTOneDriveSiteUrl -UserId $t.Id) } catch { Show-HTError "OneDrive $(Get-HTM365Label $t)" $_ } }
+        foreach ($t in @(Get-HTTargets -Module $m | Select-Object -First 3)) { try { Start-Process (Get-HTOneDriveSiteUrl -UserId $t.Id -UserPrincipalName ([string]$t.UserPrincipalName) -AllowGuess) } catch { Show-HTError "OneDrive $(Get-HTM365Label $t)" $_ } }
     } | Out-Null
     $row2 = Add-HTToolbarRow -Module $m -Title 'Udostępnienia'
     $m.C.External = Add-HTCheckBox -Parent $row2 -Text 'Tylko anonimowe i zewnętrzne' -Checked $true
@@ -1666,7 +1666,7 @@ function Invoke-HTOneDriveSelfAccess {
         param($t)
         # Własny OneDrive: dostęp już jest, a odebranie roli usunęłoby administratora własnego OneDrive
         if ([string]$t.UserPrincipalName -ieq $me) { throw 'to Twoje konto - masz już dostęp do swojego OneDrive' }
-        $site = Grant-HTOneDriveAccess -UserId $t.Id -GrantTo @($me) -AdminConnection $admin
+        $site = Grant-HTOneDriveAccess -UserId $t.Id -UserPrincipalName ([string]$t.UserPrincipalName) -GrantTo @($me) -AdminConnection $admin
         if ($days -gt 0) { [void](New-HTScheduledJob -Type 'RevokeOneDriveAccess' -RunAt (Get-Date).AddDays($days) -Object (Get-HTM365Label $t) -Description "Odebranie dostępu $me do OneDrive" -Data @{ SiteUrl = $site; Users = @($me) }) }
         @{ Szczegóły = "$me - administrator OneDrive$(if ($days -gt 0) { ", odebranie: $((Get-Date).AddDays($days).ToString('yyyy-MM-dd HH:mm'))" })"; OneDrive = $site }
     }
@@ -1689,7 +1689,7 @@ Register-HTModule -Workspace 'M365' -Category 'Konto' -Key 'm365.odtree' -Title 
     Add-HTButton -Parent $row2 -Module $m -Text 'Nadaj mi dostęp' -Icon 'E8FA' -Create -NoRowMenu -ToolTip 'Rola administratora OneDrive zaznaczonych kont dla Twojego konta (centrum administracyjne SharePoint, rola SharePoint Administrator); odebranie - zadanie zaplanowane' -OnClick { param($m) Invoke-HTOneDriveSelfAccess -Module $m } | Out-Null
     Add-HTButton -Parent $row2 -Module $m -Text 'Otwórz OneDrive' -Icon 'E8A7' -OnClick {
         param($m)
-        foreach ($t in @(Get-HTTargets -Module $m | Select-Object -First 3)) { try { Start-Process (Get-HTOneDriveSiteUrl -UserId $t.Id) } catch { Show-HTError "OneDrive $(Get-HTM365Label $t)" (ConvertTo-HTOneDriveErrorText -Message $_.Exception.Message) } }
+        foreach ($t in @(Get-HTTargets -Module $m | Select-Object -First 3)) { try { Start-Process (Get-HTOneDriveSiteUrl -UserId $t.Id -UserPrincipalName ([string]$t.UserPrincipalName) -AllowGuess) } catch { Show-HTError "OneDrive $(Get-HTM365Label $t)" $_ } }
     } | Out-Null
     $m.ResultHint = 'Wiersze w kolejności drzewa; dwuklik - folder albo plik w przeglądarce'
     $m.RowDoubleClick = {
