@@ -597,6 +597,24 @@ Register-HTSelfTest -Key 'graph.sites' -Name 'Witryny SharePoint (wyszukiwanie G
     return "Witryn: $($sites.Count)"
 }
 
+Register-HTSelfTest -Key 'graph.onedrive' -Name 'Struktura OneDrive (własne konto, 2 poziomy)' -Service 'Graph' -Area 'Konta' -Test {
+    param($ctx)
+    Assert-HTSelfTestScopes -Scopes @('Files.Read.All') -Feature 'Struktura OneDrive'
+    $me = Get-HTSelfTestMe -Context $ctx
+    try { $rows = @(Get-HTOneDriveStructure -UserId $me.Id -Depth 2 -MaxItems 5000) }
+    catch {
+        if ($_.Exception.Message -match 'nie ma jeszcze OneDrive') { return @{ Status = 'Uwaga'; Szczegóły = "$($me.UserPrincipalName): $($_.Exception.Message)" } }
+        throw
+    }
+    Assert-HTSelfTest ($rows.Count -ge 1 -and [int]$rows[0].Poziom -eq 0) 'Brak wiersza całego OneDrive'
+    $folders = @($rows | Where-Object { $_.Typ -eq 'Folder' -and [int]$_.Poziom -gt 0 })
+    $lines = @((ConvertTo-HTFolderStructureText -Rows $rows) -split "`r`n" | Where-Object { $_ })
+    Assert-HTSelfTest ($lines.Count -eq $folders.Count) "Struktura do SharePoint: linii $($lines.Count), folderów $($folders.Count)"
+    $warn = @($rows | Where-Object { $_.Uwagi })
+    if ($warn.Count) { return @{ Status = 'Uwaga'; Szczegóły = "$($rows[0].Nazwa); folderów: $($folders.Count); z błędem odczytu: $(@($warn | ForEach-Object { "$($_.Ścieżka): $($_.Uwagi)" }) -join '; ')" } }
+    return "$($rows[0].Nazwa); folderów (2 poziomy): $($folders.Count)"
+}
+
 Register-HTSelfTest -Key 'graph.extracols' -Name 'Dodatkowe kolumny: konta, grupy i urządzenia (wszystkie atrybuty)' -Service 'Graph' -Area 'Widoki' -Test {
     $notes = New-Object System.Collections.Generic.List[string]
     foreach ($key in 'M365User', 'M365Group') {
@@ -1584,6 +1602,7 @@ Register-HTSelfTestExemption -Modules @('sec.isolate') -Reason 'Izolacja odcina 
 Register-HTSelfTestExemption -Modules @('sec.consents', 'm365.consents') -Reason 'Cofnięcie działa na zgodach nadanych przez użytkowników aplikacjom - zgody testowej nie da się nadać bez logowania do aplikacji.'
 Register-HTSelfTestExemption -Modules @('sec.creds') -Reason 'Usuwa sekrety prawdziwych aplikacji; test wymagałby rejestracji aplikacji z uprawnieniami w tenancie.'
 Register-HTSelfTestExemption -Modules @('m365.onedrive') -Reason 'Wymaga OneDrive odchodzącego pracownika (konto z licencją i założonym OneDrive).'
+Register-HTSelfTestExemption -Modules @('m365.odtree') -Reason 'Dostęp nadaje się do cudzego OneDrive (drugie konto z założonym OneDrive); odczyt struktury sprawdza test «Struktura OneDrive».'
 Register-HTSelfTestExemption -Modules @('org.domains') -Reason 'Weryfikacja wymaga własnej domeny z rekordem TXT u rejestratora.'
 Register-HTSelfTestExemption -Modules @('org.selftest') -Reason 'Narzędzie autotestu - «Usuń pozostałości» usuwa wyłącznie obiekty HT-Autotest-* (sprawdzane testami jednostkowymi).'
 Register-HTSelfTestExemption -Modules @('sp.app') -Reason 'Rejestruje aplikację w Entra ID ze zgodą administratora w przeglądarce - zostawiałaby trwałą rejestrację.'
