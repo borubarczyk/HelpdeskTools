@@ -1116,6 +1116,73 @@ Register-HTM365Report -Key 'm365.rep.unlicensed' -Title 'Bez licencji' -Icon 'E8
 Register-HTM365Report -Key 'm365.rep.admins' -Title 'Role administracyjne' -Icon 'E7EF' -Description 'Członkowie aktywnych ról katalogu (Global Administrator wyróżniony).' -Query { param($m, $days) Get-HTM365AdminRoles }
 Register-HTM365Report -Key 'm365.rep.failed' -Title 'Nieudane logowania' -Icon 'E7BA' -Days -DefaultDays 24 -DaysLabel 'Ostatnie godziny:' `
     -Description 'Nieudane logowania w całej organizacji (np. ataki password spray, zablokowane konta, błędne MFA).' -Query { param($m, $hours) Get-HTM365FailedSignIns -Hours ([Math]::Min(720, $hours)) }
+
+# Raporty użycia: kto faktycznie korzysta z poczty, OneDrive, Teams i aplikacji (licencje do odzyskania, pełne skrzynki)
+function Invoke-HTUsageReportQuery {
+    param([Parameter(Mandatory)][hashtable]$Module)
+    if (-not (Assert-HTGraphScopes -Scopes @('Reports.Read.All') -Feature 'Raporty użycia Microsoft 365')) { return }
+    $report = @((Get-HTM365UsageReports).Keys)[[Math]::Max(0, $Module.C.Report.SelectedIndex)]
+    $period = @((Get-HTM365UsagePeriods).Keys)[[Math]::Max(0, $Module.C.Period.SelectedIndex)]
+    $title = (Get-HTM365UsageReports)[$report].Title
+    $count = Invoke-HTQuery -Module $Module -Name "Użycie Microsoft 365 - $title" -Background -Arguments @{ Report = $report; Period = $period; Deleted = (Test-HTChecked $Module.C.Deleted) } -ScriptBlock {
+        param($a)
+        Get-HTM365UsageReport -Report $a.Report -Period $a.Period -IncludeDeleted:$a.Deleted
+    }
+    if (-not $count -or -not $Module.Table -or -not $Module.Table.Columns.Contains('Uwagi')) { return }
+    $concealed = @($Module.Table.Rows | Where-Object { [string]$_['Uwagi'] -like '*nazwa ukryta*' }).Count
+    $unused = @($Module.Table.Rows | Where-Object { [string]$_['Uwagi'] -like '*licencja bez użycia*' }).Count
+    if ($concealed) { Show-HTToast "Nazwy kont są ukryte w raportach (ustawienie organizacji, wierszy: $concealed) - «Pokaż nazwy kont w raportach» poniżej." 'warn' 8 }
+    elseif ($unused) { Show-HTToast "Licencja bez użycia w wybranym okresie: $unused kont (wyróżnione) - filtr kolumny «Uwagi»." 'info' 6 }
+}
+
+function Set-HTReportNamesInteractive {
+    # Pokazanie albo ukrycie nazw kont w raportach użycia (ustawienie całej organizacji) z cofnięciem
+    param([Parameter(Mandatory)][hashtable]$Module, [bool]$Conceal)
+    if (-not (Assert-HTGraphScopes -Scopes @('ReportSettings.ReadWrite.All') -Feature 'Ustawienia raportów użycia')) { return }
+    try { $current = Get-HTReportConcealedNames }
+    catch { Show-HTError 'Nie odczytano ustawienia raportów.' $_; return }
+    if ($current -eq $Conceal) { Show-HTToast $(if ($Conceal) { 'Raporty już ukrywają nazwy kont.' } else { 'Raporty już pokazują nazwy kont.' }) 'info'; return }
+    $text = if ($Conceal) { 'ukrywanie nazw kont, grup i witryn w raportach użycia (skróty zamiast nazw)' } else { 'pokazywanie nazw kont, grup i witryn w raportach użycia (także w centrum administracyjnym Microsoft 365)' }
+    if (-not (Confirm-HTChange -Name 'Nazwy w raportach użycia' -Labels @('Ustawienie organizacji: raporty') -Summary @("Zmiana: $text", 'Dotyczy całej organizacji; wymaga roli Global Administrator.') -Confirm "Zmienić ustawienie raportów: $text?")) { return }
+    try {
+        Set-HTReportConcealedNames -Conceal $Conceal
+        Register-HTUndo -Operation 'Nazwy w raportach użycia' -Object 'Ustawienia organizacji' -Kind 'ReportNames' -Data @{ Conceal = [bool]$current }
+        Add-HTOperationRecord -Operation 'Nazwy w raportach użycia' -Object 'Ustawienia organizacji' -Details $text -Module $Module.Title
+        Show-HTToast "Zapisano: $text. Raporty pokażą zmianę po kilku minutach." 'ok' 7
+    }
+    catch { Show-HTError 'Nie zmieniono ustawienia raportów (rola Global Administrator?).' $_ }
+}
+
+Register-HTModule -Workspace 'M365' -Category 'Raporty' -Key 'm365.rep.usage' -Title 'Użycie Microsoft 365' -Icon 'EB05' -Service 'Graph' `
+    -Description 'Kto faktycznie używa poczty, OneDrive, SharePoint, Teams i aplikacji Office: ostatnia aktywność w każdej usłudze, rozmiary skrzynek i OneDrive, wiadomości i spotkania Teams, witryny SharePoint. Wyróżnione - licencja bez użycia w okresie i skrzynki prawie pełne. Dane Microsoft z opóźnieniem 1-2 dni (Reports.Read.All, rola np. Reports Reader).' -Build {
+    param($m)
+    $row = Add-HTToolbarRow -Module $m
+    Add-HTLabel -Parent $row -Text 'Raport:' | Out-Null
+    $m.C.Report = Add-HTComboBox -Parent $row -Items @((Get-HTM365UsageReports).Values | ForEach-Object { $_.Title }) -Width 300
+    Add-HTLabel -Parent $row -Text 'Okres:' | Out-Null
+    $m.C.Period = Add-HTComboBox -Parent $row -Items @((Get-HTM365UsagePeriods).Values | ForEach-Object { "$_ dni" }) -Selected 1 -Width 100
+    $m.C.Deleted = Add-HTCheckBox -Parent $row -Text 'Także usunięte konta'
+    Add-HTButton -Parent $row -Module $m -Text 'Generuj raport' -Icon 'E9D2' -Primary -OnClick { param($m) Invoke-HTUsageReportQuery -Module $m } | Out-Null
+    $row2 = Add-HTToolbarRow -Module $m -Title 'Nazwy kont'
+    Add-HTButton -Parent $row2 -Module $m -Text 'Sprawdź ustawienie' -Icon 'E946' -ToolTip 'Czy raporty ukrywają nazwy kont (ustawienie organizacji)' -OnClick {
+        param($m)
+        if (-not (Assert-HTGraphScopes -Scopes @('ReportSettings.Read.All') -Feature 'Ustawienia raportów użycia')) { return }
+        try { $hidden = Get-HTReportConcealedNames } catch { Show-HTError 'Nie odczytano ustawienia raportów.' $_; return }
+        Show-HTMessage -Title 'Nazwy w raportach użycia' -Tone $(if ($hidden) { 'warn' } else { 'ok' }) -Text $(if ($hidden) { 'Raporty ukrywają nazwy kont, grup i witryn (skróty zamiast UPN) - nie da się z nich ustalić, kto nie używa licencji. «Pokaż nazwy kont w raportach» zmienia to dla całej organizacji (Global Administrator).' } else { 'Raporty pokazują nazwy kont, grup i witryn.' })
+    } | Out-Null
+    Add-HTButton -Parent $row2 -Module $m -Text 'Pokaż nazwy kont w raportach' -Icon 'E7B3' -Danger -NoRowMenu -ToolTip 'Ustawienie całej organizacji (centrum administracyjne > Ustawienia organizacji > Raporty); cofnięcie w «Cofanie zmian»' -OnClick { param($m) Set-HTReportNamesInteractive -Module $m -Conceal $false } | Out-Null
+    $m.ResultHint = 'Wyróżnione: licencja bez użycia w okresie, skrzynka prawie pełna; «Dodaj kolumny z danymi» - np. stanowisko i dział'
+    Add-HTRowAction -Module $m -Text 'Zaznacz na liście użytkowników' -Icon 'E8B3' -Action {
+        param($m, $rows)
+        $upns = @($rows | ForEach-Object { [string]$_.UPN } | Where-Object { $_ -match '@' })
+        $p = Get-HTPanel 'm365users'
+        $found = 0
+        foreach ($r in $p.Table.Rows) { if ($upns -contains ([string]$r['Sub']).Split(' ')[0]) { $r['Sel'] = $true; $found++ } }
+        Update-HTTargetCount $p
+        Show-HTToast "Zaznaczono na liście: $found (np. do licencji, blokady lub offboardingu)." 'ok'
+    }
+    Add-HTRowAction -Module $m -Text 'Otwórz w przeglądarce' -Icon 'E8A7' -Action { param($m, $rows) foreach ($r in @($rows | Where-Object { [string]$_.Adres -match '^https://' } | Select-Object -First 5)) { Start-Process ([string]$r.Adres) } }
+}
 #endregion
 
 #region Narzędzia helpdesku: wizytówka, porównanie kont, diagnoza logowania, dostęp warunkowy i zgody użytkownika

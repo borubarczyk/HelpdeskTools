@@ -50,6 +50,8 @@ function Get-HTDefaultConfig {
         PinLength                 = 0
         ConfirmBeforeClose        = $true
         # Funkcje lokalnego Active Directory (on-premises) - domyślnie ukryte, zmiana po ponownym uruchomieniu
+        # Język interfejsu: pl albo kod słownika z folderu Lang (np. en) - po ponownym uruchomieniu
+        Language                  = "pl"
         ShowOnPremises            = $false
         # Zapytania Microsoft Graph w tle (okno nie zamarza) i powiadomienie Windows po długiej operacji (sekundy, 0 = bez)
         BackgroundQueries         = $true

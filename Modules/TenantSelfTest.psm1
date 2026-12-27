@@ -597,6 +597,18 @@ Register-HTSelfTest -Key 'graph.sites' -Name 'Witryny SharePoint (wyszukiwanie G
     return "Witryn: $($sites.Count)"
 }
 
+Register-HTSelfTest -Key 'graph.usage' -Name 'Raporty użycia Microsoft 365 (aktywność kont, skrzynki, 7 dni)' -Service 'Graph' -Area 'Raporty' -Test {
+    Assert-HTSelfTestScopes -Scopes @('Reports.Read.All') -Feature 'Raporty użycia Microsoft 365'
+    $active = @(Get-HTM365UsageReport -Report 'Active' -Period 'D7')
+    $mailbox = @(Get-HTM365UsageReport -Report 'Mailbox' -Period 'D7')
+    Assert-HTSelfTest ($active.Count -gt 0) 'Raport aktywności kont jest pusty'
+    $concealed = @($active | Where-Object { [string]$_.Uwagi -like '*nazwa ukryta*' }).Count
+    $unused = @($active | Where-Object { [string]$_.Uwagi -like '*licencja bez użycia*' }).Count
+    $summary = "kont: $($active.Count) (licencja bez użycia: $unused), skrzynek: $($mailbox.Count), dane z dnia: $(if ($active[0].'Dane z dnia') { ([datetime]$active[0].'Dane z dnia').ToString('yyyy-MM-dd') } else { '?' })"
+    if ($concealed) { return @{ Status = 'Uwaga'; Szczegóły = "$summary; nazwy kont ukryte ustawieniem organizacji - «Pokaż nazwy kont w raportach»" } }
+    return $summary
+}
+
 Register-HTSelfTest -Key 'graph.onedrive' -Name 'Struktura OneDrive (własne konto, 2 poziomy)' -Service 'Graph' -Area 'Konta' -Test {
     param($ctx)
     Assert-HTSelfTestScopes -Scopes @('Files.Read.All') -Feature 'Struktura OneDrive'
@@ -1602,6 +1614,7 @@ Register-HTSelfTestExemption -Modules @('sec.isolate') -Reason 'Izolacja odcina 
 Register-HTSelfTestExemption -Modules @('sec.consents', 'm365.consents') -Reason 'Cofnięcie działa na zgodach nadanych przez użytkowników aplikacjom - zgody testowej nie da się nadać bez logowania do aplikacji.'
 Register-HTSelfTestExemption -Modules @('sec.creds') -Reason 'Usuwa sekrety prawdziwych aplikacji; test wymagałby rejestracji aplikacji z uprawnieniami w tenancie.'
 Register-HTSelfTestExemption -Modules @('m365.onedrive') -Reason 'Wymaga OneDrive odchodzącego pracownika (konto z licencją i założonym OneDrive).'
+Register-HTSelfTestExemption -Modules @('m365.rep.usage') -Reason 'Zmienia ustawienie całej organizacji (ukrywanie nazw w raportach użycia) - odczyt raportów sprawdza test «Raporty użycia Microsoft 365».'
 Register-HTSelfTestExemption -Modules @('m365.odtree') -Reason 'Dostęp nadaje się do cudzego OneDrive (drugie konto z założonym OneDrive); odczyt struktury sprawdza test «Struktura OneDrive».'
 Register-HTSelfTestExemption -Modules @('org.domains') -Reason 'Weryfikacja wymaga własnej domeny z rekordem TXT u rejestratora.'
 Register-HTSelfTestExemption -Modules @('org.selftest') -Reason 'Narzędzie autotestu - «Usuń pozostałości» usuwa wyłącznie obiekty HT-Autotest-* (sprawdzane testami jednostkowymi).'

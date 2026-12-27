@@ -597,6 +597,7 @@ $script:UndoKinds = @{
     GroupMember       = @{ Title = 'Przywrócenie członkostwa w grupie'; Service = 'Graph' }
     Manager           = @{ Title = 'Przywrócenie przełożonego'; Service = 'Graph' }
     PerUserMfa        = @{ Title = 'Przywrócenie MFA na koncie (per-user)'; Service = 'Graph' }
+    ReportNames       = @{ Title = 'Przywrócenie ukrywania nazw kont w raportach użycia'; Service = 'Graph' }
 }
 
 function Get-HTUndoKinds { return $script:UndoKinds }
@@ -639,6 +640,7 @@ function Invoke-HTUndo {
             else { Add-HTM365GroupMember -GroupId $d.GroupId -MemberId $d.UserId; 'Dodano ponownie do grupy' }
         }
         'PerUserMfa' { Set-HTM365PerUserMfaState -Id $d.UserId -State ([string]$d.State); "Przywrócono MFA na koncie: $(Get-HTPerUserMfaStateLabel ([string]$d.State))" }
+        'ReportNames' { Set-HTReportConcealedNames -Conceal ([bool]$d.Conceal); $(if ($d.Conceal) { 'Raporty użycia znowu ukrywają nazwy kont' } else { 'Raporty użycia pokazują nazwy kont' }) }
         'Manager' {
             if ($d.ManagerId) { Set-HTM365UserManager -Id $d.UserId -ManagerId $d.ManagerId; 'Przywrócono poprzedniego przełożonego' }
             else { Remove-HTM365UserManager -Id $d.UserId; 'Usunięto przełożonego (wcześniej brak)' }
