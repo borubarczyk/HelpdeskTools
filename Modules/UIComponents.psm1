@@ -8118,8 +8118,89 @@ function Show-HTSupportDialog {
     $zip = New-HTButton -Text 'Zapisz paczkę ZIP (z dziennikiem)' -Icon 'E74E'
     $zip.add_Click($script:SupportDialogEvents.Zip)
     [void]$w.FindName('dlgExtra').Children.Add($zip)
+    $bug = New-HTButton -Text 'Zgłoś błąd…' -Icon 'E82F' -ToolTip 'Opis błędu e-mailem (z tymi danymi w załączniku) albo na GitHubie (bez danych - repozytorium publiczne)'
+    $bug.Margin = '8,0,0,0'
+    $bug.add_Click({ param($s, $e) Close-HTDialog -Window ([System.Windows.Window]::GetWindow($s)) -Ok $false; Invoke-HTUiAction -Module $null -Action { Show-HTFeedbackDialog -Kind 'Bug' } })
+    [void]$w.FindName('dlgExtra').Children.Add($bug)
     $w.FindName('spText').Text = $text
     [void](Invoke-HTDialog $w)
+}
+
+function Get-HTFeedbackMethods {
+    # Sposoby wysłania propozycji: formularz GitHub, e-mail na adres z Ustawień, schowek
+    $mail = @(Split-HTInputList -Text ([string]$Global:HTConfig.FeedbackEmail))
+    return [ordered]@{
+        GitHub = 'GitHub - formularz zgłoszenia w przeglądarce (publiczny, konto GitHub)'
+        Mail   = $(if ($mail.Count) { "E-mail do: $($mail -join ', ') (z Twojej skrzynki)" } else { 'E-mail (najpierw ustaw adres: Ustawienia › Teams i e-mail)' })
+        Copy   = 'Kopiuj do schowka (do wklejenia w Teams albo e-mail)'
+    }
+}
+
+function Show-HTFeedbackDialog {
+    <#
+        Propozycja funkcji albo zgłoszenie błędu: formularz na GitHubie z wypełnionymi polami (repozytorium publiczne -
+        bez danych diagnostycznych), e-mail na adres z Ustawień (opcjonalnie z danymi z «Zgłoś problem» w załączniku)
+        albo tekst do schowka. Moduł uzupełniany z modułu, w którym jesteś.
+    #>
+    param([ValidateSet('Feature', 'Bug')][string]$Kind = 'Feature')
+    $kinds = Get-HTFeedbackKinds
+    $methods = Get-HTFeedbackMethods
+    $mail = @(Split-HTInputList -Text ([string]$Global:HTConfig.FeedbackEmail))
+    $active = Get-HTActiveModule
+    $moduleText = if ($active) { "$(if ($active.WorkspaceTitle) { "$($active.WorkspaceTitle) › " })$($active.Title)" } else { '' }
+    $form = Show-HTFormDialog -Title 'Zaproponuj funkcję albo zgłoś błąd' -Description 'Czego brakuje albo co nie działa - wersja programu dołącza się sama.' -Icon 'E82F' -OkText 'Wyślij' -Width 720 -MaxHeight 620 -Fields @(
+        @{ Name = 'Kind'; Label = 'Rodzaj'; Type = 'Combo'; Options = @($kinds.Values | ForEach-Object { $_.Title }); Default = $kinds[$Kind].Title }
+        @{ Name = 'Title'; Label = 'Tytuł (krótko, czego dotyczy)'; Required = $true; Placeholder = 'np. Drzewo folderów w strukturze OneDrive' }
+        @{ Name = 'Module'; Label = 'Moduł'; Default = $moduleText; Hint = 'Uzupełniony z modułu, w którym jesteś - zmień albo wpisz «nowy».' }
+        @{ Name = 'Description'; Label = 'Co chcesz zrobić? (błąd: co się dzieje)'; Type = 'Multiline'; Required = $true; Height = 110 }
+        @{ Name = 'Reason'; Label = 'Po co i jak to robisz teraz? (błąd: kroki i czego oczekiwałeś)'; Type = 'Multiline'; Height = 80 }
+        @{ Name = 'Method'; Label = 'Wyślij przez'; Type = 'Combo'; Options = @($methods.Values); Default = $(if ($mail.Count) { $methods.Mail } else { $methods.GitHub }) }
+        @{ Name = 'Diagnostics'; Label = 'Dołącz dane z «Zgłoś problem» (wersje, połączenia, ostatnie błędy i dziennik) jako załącznik'; Type = 'Check'; Default = ($Kind -eq 'Bug'); ShowWhen = @{ Field = 'Method'; Values = @($methods.Mail) } }
+        @{ Type = 'Info'; Label = 'Repozytorium na GitHubie jest publiczne - nie wpisuj nazw tenantów, kont ani danych klientów. Dane diagnostyczne (zawierają nazwy tenantu i kont) można dołączyć tylko do e-maila.' }
+    )
+    if (-not $form) { return }
+    $kindKey = @($kinds.Keys | Where-Object { $kinds[$_].Title -eq [string]$form.Kind })[0]
+    if (-not $kindKey) { $kindKey = 'Feature' }
+    $feedback = New-HTFeedback -Kind $kindKey -Title ([string]$form.Title) -Description ([string]$form.Description) -Reason ([string]$form.Reason) -Module ([string]$form.Module)
+    switch ([string]$form.Method) {
+        $methods.GitHub {
+            try { $link = Get-HTFeedbackIssueUrl -Feedback $feedback }
+            catch { Show-HTError 'Nie przygotowano formularza na GitHubie.' $_; return }
+            if ($link.Truncated) { Set-HTClipboard $feedback.Text }
+            Start-Process $link.Url
+            Write-Log -Message "Zaproponuj funkcję: formularz GitHub - $($feedback.Title)" -Type 'Info'
+            Show-HTToast $(if ($link.Truncated) { 'Otwarto formularz na GitHubie - długi opis jest skrócony, pełny tekst jest w schowku. Sprawdź i kliknij «Create».' } else { 'Otwarto formularz zgłoszenia na GitHubie - sprawdź i kliknij «Create».' }) 'ok' 7
+        }
+        $methods.Mail {
+            if (-not $mail.Count) {
+                Set-HTClipboard $feedback.Text
+                Show-HTWarning 'Nie ustawiono adresu do propozycji - Ustawienia › Teams i e-mail › «Adres do propozycji funkcji i zgłoszeń błędów». Treść skopiowano do schowka.' -Title 'Zaproponuj funkcję'
+                return
+            }
+            if (-not (Assert-HTConnection -Service 'Graph')) { Set-HTClipboard $feedback.Text; Show-HTToast 'Treść skopiowano do schowka - wyślesz ją po połączeniu z Microsoft 365.' 'info' 6; return }
+            if (-not (Assert-HTGraphScopes -Scopes @('Mail.Send') -Feature 'Wysyłanie propozycji e-mailem')) { Set-HTClipboard $feedback.Text; return }
+            $diagnostics = ''
+            if ($form.Diagnostics) {
+                Set-HTBusy -Busy $true -Text 'Zbieranie danych do zgłoszenia…'
+                try { $diagnostics = Format-HTSupportReport -Sections (Get-HTSupportSections) }
+                catch { Write-Log -Message "Zaproponuj funkcję: dane diagnostyczne - $($_.Exception.Message)" -Type 'Warn' }
+                finally { Set-HTBusy -Busy $false -Text 'Gotowe' }
+            }
+            try {
+                Send-HTFeedbackMail -Feedback $feedback -To $mail -Diagnostics $diagnostics
+                Show-HTToast "Wysłano: $($feedback.Title) - do $($mail -join ', ')$(if ($diagnostics) { ' (z danymi diagnostycznymi)' })." 'ok' 6
+            }
+            catch {
+                Set-HTClipboard $feedback.Text
+                Show-HTError 'Nie wysłano e-maila - treść skopiowano do schowka.' $_
+            }
+        }
+        default {
+            Set-HTClipboard $feedback.Text
+            Write-Log -Message "Zaproponuj funkcję: skopiowano - $($feedback.Title)" -Type 'Info'
+            Show-HTToast 'Skopiowano propozycję do schowka - wklej ją w Teams albo e-mail.' 'ok'
+        }
+    }
 }
 #endregion
 
