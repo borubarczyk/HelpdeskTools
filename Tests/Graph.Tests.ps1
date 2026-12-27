@@ -611,3 +611,58 @@ Describe "Rejestracja MFA i MFA na koncie (per-user)" {
         Get-HTPerUserMfaStateLabel '' | Should -Be ''
     }
 }
+
+Describe "Raporty użycia Microsoft 365" {
+    BeforeAll {
+        $script:ActiveCsv = @(
+            [PSCustomObject]@{ 'Report Refresh Date' = '2026-12-20'; 'User Principal Name' = 'jan@firma.pl'; 'Display Name' = 'Jan'; 'Is Deleted' = 'False'; 'Has Exchange License' = 'True'; 'Exchange Last Activity Date' = '2026-12-19'; 'OneDrive Last Activity Date' = '2026-11-01'; 'SharePoint Last Activity Date' = ''; 'Teams Last Activity Date' = '2026-12-18'; 'Assigned Products' = 'MICROSOFT 365 BUSINESS STANDARD+MICROSOFT DEFENDER' }
+            [PSCustomObject]@{ 'Report Refresh Date' = '2026-12-20'; 'User Principal Name' = 'anna@firma.pl'; 'Display Name' = 'Anna'; 'Is Deleted' = 'False'; 'Has Exchange License' = 'True'; 'Exchange Last Activity Date' = '2026-09-01'; 'OneDrive Last Activity Date' = ''; 'SharePoint Last Activity Date' = ''; 'Teams Last Activity Date' = ''; 'Assigned Products' = 'MICROSOFT 365 BUSINESS BASIC' }
+            [PSCustomObject]@{ 'Report Refresh Date' = '2026-12-20'; 'User Principal Name' = 'stary@firma.pl'; 'Display Name' = 'Stary'; 'Is Deleted' = 'True'; 'Has Exchange License' = 'False'; 'Exchange Last Activity Date' = ''; 'OneDrive Last Activity Date' = ''; 'SharePoint Last Activity Date' = ''; 'Teams Last Activity Date' = ''; 'Assigned Products' = '' }
+        )
+    }
+
+    It "aktywność kont: ostatnia aktywność ze wszystkich usług, dni bez aktywności, licencja bez użycia, bez usuniętych kont" {
+        $rows = @(ConvertFrom-HTUsageReportRows -Report 'Active' -Rows $script:ActiveCsv -PeriodDays 30)
+        $rows.Count | Should -Be 2
+        $jan = $rows | Where-Object { $_.UPN -eq 'jan@firma.pl' }
+        $jan.'Ostatnia aktywność' | Should -Be ([datetime]'2026-12-19')
+        $jan.'Dni bez aktywności' | Should -Be 1
+        $jan.Licencje | Should -Be 'MICROSOFT 365 BUSINESS STANDARD, MICROSOFT DEFENDER'
+        $jan.'Poczta - ostatnio' | Should -BeOfType [datetime]
+        $jan.Uwagi | Should -Be ''
+        $anna = $rows | Where-Object { $_.UPN -eq 'anna@firma.pl' }
+        $anna.Uwagi | Should -Match 'licencja bez użycia w ostatnich 30 dniach'
+        $anna.__flag | Should -Be 'warn'
+        @(ConvertFrom-HTUsageReportRows -Report 'Active' -Rows $script:ActiveCsv -IncludeDeleted).Count | Should -Be 3
+    }
+
+    It "skrzynki: rozmiar jako tekst i bajty, procent limitu i skrzynka prawie pełna" {
+        $csv = @([PSCustomObject]@{ 'Report Refresh Date' = '2026-12-20'; 'User Principal Name' = 'jan@firma.pl'; 'Display Name' = 'Jan'; 'Is Deleted' = 'False'; 'Storage Used (Byte)' = '52613349376'; 'Prohibit Send Quota (Byte)' = '53687091200'; 'Item Count' = '120000'; 'Has Archive' = 'False'; 'Last Activity Date' = '2026-12-20'; 'Recipient Type' = 'User' })
+        $row = @(ConvertFrom-HTUsageReportRows -Report 'Mailbox' -Rows $csv)[0]
+        $row.'Zajęte (B)' | Should -Be 52613349376
+        $row.Zajęte | Should -Match 'GB'
+        $row.'Zajęte (%)' | Should -Be 98
+        $row.Uwagi | Should -Match 'skrzynka prawie pełna \(98% limitu wysyłania\)'
+        $row.__flag | Should -Be 'crit'
+        $row.Archiwum | Should -Be 'Nie'
+        $row.Elementy | Should -Be 120000
+    }
+
+    It "ukryte nazwy kont są oznaczane" {
+        $csv = @([PSCustomObject]@{ 'Report Refresh Date' = '2026-12-20'; 'User Principal Name' = '1A2B3C4D5E6F708192A3B4C5D6E7F801'; 'Display Name' = 'FF00112233445566778899AABBCCDDEE'; 'Is Deleted' = 'False'; 'Last Activity Date' = '2026-12-19'; 'Send Count' = '5' })
+        (@(ConvertFrom-HTUsageReportRows -Report 'Email' -Rows $csv)[0]).Uwagi | Should -Match 'nazwa ukryta'
+        Test-HTConcealedReportName 'jan@firma.pl' | Should -BeFalse
+    }
+
+    It "pobiera CSV raportu przez Graph (plik tymczasowy) z okresem" {
+        Mock -ModuleName GraphAPIM365Users Invoke-HTMgGraphRequest {
+            $script:UsageUri = $Params.Uri
+            [System.IO.File]::WriteAllText($Params.OutputFilePath, ([string][char]0xFEFF) + "Report Refresh Date,User Principal Name,Display Name,Is Deleted,Last Activity Date,Send Count`r`n2026-12-20,jan@firma.pl,Jan,False,2026-12-19,7`r`n", [System.Text.Encoding]::UTF8)
+        }
+        $rows = @(Get-HTM365UsageReport -Report 'Email' -Period 'D7')
+        $script:UsageUri | Should -Match "reports/getEmailActivityUserDetail\(period='D7'\)$"
+        $rows.Count | Should -Be 1
+        $rows[0].UPN | Should -Be 'jan@firma.pl'
+        $rows[0].Wysłane | Should -Be 7
+    }
+}

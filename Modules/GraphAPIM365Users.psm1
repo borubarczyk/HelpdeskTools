@@ -945,6 +945,144 @@ function Get-HTM365GuestUsers {
 }
 
 # Stan rejestracji metod uwierzytelniania (MFA, SSPR, passwordless)
+#region Raporty użycia Microsoft 365 (Reports.Read.All; dane Microsoft z opóźnieniem 1-2 dni)
+# Raport -> funkcja Graph (CSV) i kolumny: nagłówek CSV -> kolumna programu (w tej kolejności); Activity - daty aktywności
+$script:UsageReports = [ordered]@{
+    Active   = @{ Title = 'Aktywność kont (wszystkie usługi)'; Function = 'getOffice365ActiveUserDetail'; Activity = @('Exchange Last Activity Date', 'OneDrive Last Activity Date', 'SharePoint Last Activity Date', 'Teams Last Activity Date', 'Yammer Last Activity Date')
+        Columns = [ordered]@{ 'Display Name' = 'Nazwa'; 'User Principal Name' = 'UPN'; 'Assigned Products' = 'Licencje'; 'Exchange Last Activity Date' = 'Poczta - ostatnio'; 'OneDrive Last Activity Date' = 'OneDrive - ostatnio'; 'SharePoint Last Activity Date' = 'SharePoint - ostatnio'; 'Teams Last Activity Date' = 'Teams - ostatnio' } }
+    Mailbox  = @{ Title = 'Skrzynki: rozmiar i aktywność'; Function = 'getMailboxUsageDetail'; Activity = @('Last Activity Date')
+        Columns = [ordered]@{ 'Display Name' = 'Nazwa'; 'User Principal Name' = 'UPN'; 'Recipient Type' = 'Typ skrzynki'; 'Storage Used (Byte)' = 'Zajęte'; 'Prohibit Send Quota (Byte)' = 'Limit wysyłania'; 'Issue Warning Quota (Byte)' = 'Limit ostrzeżenia'; 'Item Count' = 'Elementy'; 'Deleted Item Count' = 'Usunięte elementy'; 'Has Archive' = 'Archiwum'; 'Last Activity Date' = 'Ostatnia aktywność' } }
+    OneDrive = @{ Title = 'OneDrive: rozmiar i aktywność'; Function = 'getOneDriveUsageAccountDetail'; Activity = @('Last Activity Date')
+        Columns = [ordered]@{ 'Owner Display Name' = 'Nazwa'; 'Owner Principal Name' = 'UPN'; 'Storage Used (Byte)' = 'Zajęte'; 'Storage Allocated (Byte)' = 'Przydział'; 'File Count' = 'Pliki'; 'Active File Count' = 'Pliki aktywne'; 'Last Activity Date' = 'Ostatnia aktywność'; 'Site URL' = 'Adres' } }
+    Teams    = @{ Title = 'Teams: aktywność kont'; Function = 'getTeamsUserActivityUserDetail'; Activity = @('Last Activity Date')
+        Columns = [ordered]@{ 'Display Name' = 'Nazwa'; 'User Principal Name' = 'UPN'; 'Team Chat Message Count' = 'Wiadomości w zespołach'; 'Private Chat Message Count' = 'Czaty prywatne'; 'Call Count' = 'Połączenia'; 'Meeting Count' = 'Spotkania'; 'Meetings Organized Count' = 'Spotkania zorganizowane'; 'Last Activity Date' = 'Ostatnia aktywność'; 'Assigned Products' = 'Licencje'; 'User Id' = 'Id' } }
+    Email    = @{ Title = 'Poczta: wysłane i odebrane'; Function = 'getEmailActivityUserDetail'; Activity = @('Last Activity Date')
+        Columns = [ordered]@{ 'Display Name' = 'Nazwa'; 'User Principal Name' = 'UPN'; 'Send Count' = 'Wysłane'; 'Receive Count' = 'Odebrane'; 'Read Count' = 'Przeczytane'; 'Meeting Created Count' = 'Utworzone spotkania'; 'Last Activity Date' = 'Ostatnia aktywność'; 'Assigned Products' = 'Licencje' } }
+    Sites    = @{ Title = 'Witryny SharePoint: rozmiar i aktywność'; Function = 'getSharePointSiteUsageDetail'; Activity = @('Last Activity Date')
+        Columns = [ordered]@{ 'Site URL' = 'Adres'; 'Owner Display Name' = 'Właściciel'; 'Owner Principal Name' = 'UPN właściciela'; 'Storage Used (Byte)' = 'Zajęte'; 'Storage Allocated (Byte)' = 'Przydział'; 'File Count' = 'Pliki'; 'Active File Count' = 'Pliki aktywne'; 'Page View Count' = 'Wyświetlenia stron'; 'Visited Page Count' = 'Odwiedzone strony'; 'Last Activity Date' = 'Ostatnia aktywność'; 'Root Web Template' = 'Szablon' } }
+    Apps     = @{ Title = 'Aplikacje Microsoft 365 (Office)'; Function = 'getM365AppUserDetail'; Activity = @('Last Activity Date')
+        Columns = [ordered]@{ 'Display Name' = 'Nazwa'; 'User Principal Name' = 'UPN'; 'Last Activity Date' = 'Ostatnia aktywność'; 'Last Activation Date' = 'Ostatnia aktywacja'; 'Windows' = 'Windows'; 'Mac' = 'Mac'; 'Mobile' = 'Urządzenia mobilne'; 'Web' = 'Przeglądarka'; 'Outlook' = 'Outlook'; 'Word' = 'Word'; 'Excel' = 'Excel'; 'PowerPoint' = 'PowerPoint'; 'OneNote' = 'OneNote'; 'Teams' = 'Teams' } }
+}
+$script:UsagePeriods = [ordered]@{ D7 = 7; D30 = 30; D90 = 90; D180 = 180 }
+
+function Get-HTM365UsageReports { return $script:UsageReports }
+function Get-HTM365UsagePeriods { return $script:UsagePeriods }
+
+function Get-HTM365UsageReportCsv {
+    # Raport Microsoft Graph (reports/<funkcja>(period='D30')) - CSV pobierany do pliku tymczasowego
+    param ([Parameter(Mandatory)][string]$Function, [ValidateSet('D7', 'D30', 'D90', 'D180')][string]$Period = 'D30')
+    $file = Join-Path ([System.IO.Path]::GetTempPath()) ("ht-usage-{0}.csv" -f [guid]::NewGuid().ToString('N'))
+    try {
+        Invoke-HTMgGraphRequest -Params @{ Uri = (Resolve-HTGraphUri -Uri "reports/$Function(period='$Period')"); Method = 'GET'; OutputFilePath = $file; ErrorAction = 'Stop' } | Out-Null
+        if (-not (Test-Path -LiteralPath $file)) { return @() }
+        $text = [System.IO.File]::ReadAllText($file, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+        if (-not $text.Trim()) { return @() }
+        return @($text | ConvertFrom-Csv)
+    }
+    finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+}
+
+function Test-HTConcealedReportName {
+    # Nazwa ukryta w raportach (ustawienie organizacji): skrót szesnastkowy zamiast UPN
+    param ([AllowNull()][AllowEmptyString()][string]$Value)
+    return ([string]$Value -match '^[0-9A-Fa-f]{32}$')
+}
+
+function ConvertTo-HTUsageValue {
+    # Wartość z CSV raportu: daty (rrrr-mm-dd), Yes/No i True/False, liczby; pusta - $null
+    param ([AllowNull()][AllowEmptyString()][string]$Value)
+    $v = ([string]$Value).Trim()
+    if (-not $v) { return $null }
+    if ($v -match '^(Yes|True)$') { return 'Tak' }
+    if ($v -match '^(No|False)$') { return 'Nie' }
+    if ($v -match '^\d{4}-\d{2}-\d{2}$') { return [datetime]::ParseExact($v, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture) }
+    if ($v -match '^-?\d+$') { $n = 0L; if ([long]::TryParse($v, [ref]$n)) { return $n } }
+    return $v
+}
+
+function ConvertFrom-HTUsageReportRows {
+    <#
+        Wiersze CSV raportu użycia jako wiersze programu: kolumny po polsku (rozmiary - tekst i bajty «(B)», daty,
+        Tak/Nie), ostatnia aktywność ze wszystkich usług, dni bez aktywności, uwagi (licencja bez użycia w okresie,
+        skrzynka prawie pełna, nazwa ukryta) i data danych. Konta usunięte - tylko z -IncludeDeleted.
+    #>
+    param (
+        [Parameter(Mandatory)][string]$Report,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows,
+        [int]$PeriodDays = 30,
+        [switch]$IncludeDeleted
+    )
+    $def = $script:UsageReports[$Report]
+    if (-not $def) { throw "Nieznany raport użycia: $Report" }
+    foreach ($r in @($Rows | Where-Object { $_ })) {
+        $props = @($r.PSObject.Properties.Name)
+        if (-not $IncludeDeleted -and $props -contains 'Is Deleted' -and [string]$r.'Is Deleted' -eq 'True') { continue }
+        $refresh = ConvertTo-HTUsageValue ([string]$r.'Report Refresh Date')
+        $row = [ordered]@{}
+        foreach ($src in $def.Columns.Keys) {
+            if ($props -notcontains $src) { continue }
+            $name = $def.Columns[$src]
+            $raw = [string]$r.$src
+            if ($src -like '*(Byte)') {
+                $bytes = ConvertTo-HTUsageValue $raw
+                $row[$name] = if ($null -ne $bytes) { Format-HTBytes $bytes } else { $null }
+                $row["$name (B)"] = $bytes
+            }
+            elseif ($src -eq 'Assigned Products') { $row[$name] = (@($raw -split '\+' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ', ') }
+            else { $row[$name] = ConvertTo-HTUsageValue $raw }
+        }
+        $dates = @($def.Activity | Where-Object { $props -contains $_ } | ForEach-Object { ConvertTo-HTUsageValue ([string]$r.$_) } | Where-Object { $_ -is [datetime] } | Sort-Object -Descending)
+        $last = if ($dates.Count) { $dates[0] } else { $null }
+        if ($Report -eq 'Active') { $row['Ostatnia aktywność'] = $last }
+        $reference = if ($refresh -is [datetime]) { $refresh } else { (Get-Date).Date }
+        $row['Dni bez aktywności'] = if ($last) { [int]($reference - $last).TotalDays } else { $null }
+        $notes = New-Object System.Collections.Generic.List[string]
+        $flag = ''
+        $licensed = ($props -contains 'Assigned Products' -and [string]$r.'Assigned Products') -or @($props | Where-Object { $_ -like 'Has * License' -and [string]$r.$_ -eq 'True' }).Count -gt 0
+        if ($licensed -and (-not $last -or ($reference - $last).TotalDays -gt $PeriodDays)) { $notes.Add("licencja bez użycia w ostatnich $PeriodDays dniach"); $flag = 'warn' }
+        if ($Report -eq 'Mailbox') {
+            $used = ConvertTo-HTUsageValue ([string]$r.'Storage Used (Byte)')
+            $limit = ConvertTo-HTUsageValue ([string]$r.'Prohibit Send Quota (Byte)')
+            if ($used -is [long] -and $limit -is [long] -and $limit -gt 0) {
+                $percent = [Math]::Round(100 * $used / $limit)
+                $row['Zajęte (%)'] = [int]$percent
+                if ($percent -ge 90) { $notes.Add("skrzynka prawie pełna ($percent% limitu wysyłania)"); $flag = $(if ($percent -ge 98) { 'crit' } else { 'warn' }) }
+            }
+        }
+        foreach ($col in 'User Principal Name', 'Owner Principal Name', 'Display Name', 'Owner Display Name') {
+            if ($props -contains $col -and (Test-HTConcealedReportName ([string]$r.$col))) { $notes.Add('nazwa ukryta (ustawienie organizacji)'); break }
+        }
+        $row['Uwagi'] = ($notes -join '; ')
+        $row['Dane z dnia'] = $refresh
+        $row['__flag'] = $flag
+        [PSCustomObject]$row
+    }
+}
+
+function Get-HTM365UsageReport {
+    # Raport użycia Microsoft 365 (Reports.Read.All, rola np. Reports Reader albo Global Reader)
+    param ([Parameter(Mandatory)][ValidateScript({ $script:UsageReports.Contains($_) })][string]$Report, [ValidateSet('D7', 'D30', 'D90', 'D180')][string]$Period = 'D30', [switch]$IncludeDeleted)
+    $def = $script:UsageReports[$Report]
+    $csv = @(Get-HTM365UsageReportCsv -Function $def.Function -Period $Period)
+    $rows = @(ConvertFrom-HTUsageReportRows -Report $Report -Rows $csv -PeriodDays $script:UsagePeriods[$Period] -IncludeDeleted:$IncludeDeleted)
+    if (@($rows | Where-Object { [string]$_.Uwagi -like '*nazwa ukryta*' }).Count) {
+        Write-Log -Message "Raport użycia ($($def.Title)): nazwy kont są ukryte ustawieniem organizacji - «Pokaż nazwy kont w raportach» albo centrum administracyjne > Ustawienia organizacji > Raporty." -Type 'Warn'
+    }
+    return $rows
+}
+
+function Get-HTReportConcealedNames {
+    # Czy raporty użycia ukrywają nazwy kont, grup i witryn (admin/reportSettings, ReportSettings.Read.All)
+    return [bool](Invoke-HTGraphRequest -Uri 'admin/reportSettings').displayConcealedNames
+}
+
+function Set-HTReportConcealedNames {
+    # Ukrywanie nazw w raportach użycia dla całej organizacji (ReportSettings.ReadWrite.All, rola Global Administrator)
+    param ([Parameter(Mandatory)][bool]$Conceal)
+    Invoke-HTGraphRequest -Uri 'admin/reportSettings' -Method PATCH -Body @{ displayConcealedNames = $Conceal } | Out-Null
+}
+#endregion
+
 #region Rejestracja MFA i MFA na koncie (per-user MFA)
 <#
     MFA na koncie (per-user MFA) - dla tenantów bez Entra ID P1 i dostępu warunkowego: «enabled» (konto objęte MFA,
