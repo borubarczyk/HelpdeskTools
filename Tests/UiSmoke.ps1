@@ -244,6 +244,20 @@ try {
 }
 catch { $failures.Add("Drzewo OneDrive: $($_.Exception.Message)") }
 
+# Zaproponuj funkcję: okno buduje się (przechwycone - bez pokazywania), sposoby wysłania, przycisk na pasku dziennika
+try {
+    Start-HTDialogCapture
+    try { Show-HTFeedbackDialog -Kind 'Feature'; Show-HTFeedbackDialog -Kind 'Bug' }
+    finally { $captured = @(Stop-HTDialogCapture) }
+    if (-not @($captured | Where-Object { [string]$_.Title -eq 'Zaproponuj funkcję albo zgłoś błąd' }).Count) { $failures.Add("Zaproponuj funkcję: okno się nie zbudowało (przechwycono: $(@($captured | ForEach-Object { $_.Title }) -join ', ')).") }
+    $fm = Get-HTFeedbackMethods
+    if (@($fm.Keys) -join ',' -ne 'GitHub,Mail,Copy') { $failures.Add("Zaproponuj funkcję: sposoby wysłania $(@($fm.Keys) -join ',').") }
+    $fbButton = $HT_UI.Controls['btnLogFeedback']
+    if (-not $fbButton) { $failures.Add('Zaproponuj funkcję: brak przycisku na pasku dziennika.') }
+    Write-Host 'Zaproponuj funkcję: okno, sposoby wysłania i przycisk - OK.'
+}
+catch { $failures.Add("Zaproponuj funkcję: $($_.Exception.Message)") }
+
 # Przegląd wszystkich sekcji bez połączeń: moduły usług - pominięte, moduły bez usług - przycisk odczytu naprawdę
 try {
     $sweep = @(Invoke-HTModuleSweep -ExcludeKeys @('sites.connect', 'org.selftest'))

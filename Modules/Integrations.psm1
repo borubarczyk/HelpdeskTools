@@ -97,6 +97,105 @@ function Send-HTGraphMail {
 }
 #endregion
 
+#region Propozycje funkcji i zgłoszenia błędów (GitHub, e-mail, schowek)
+# Rodzaje zgłoszeń - szablony formularzy w .github/ISSUE_TEMPLATE (pola module, version, description, reason)
+$script:FeedbackKinds = [ordered]@{
+    Feature = @{ Title = 'Propozycja funkcji'; Prefix = '[Funkcja]'; Template = 'feature_request.yml'; Description = 'Co chcesz zrobić?'; Reason = 'Po co i jak to robisz teraz?' }
+    Bug     = @{ Title = 'Błąd'; Prefix = '[Błąd]'; Template = 'bug_report.yml'; Description = 'Co się dzieje?'; Reason = 'Kroki i czego oczekiwałeś' }
+}
+
+function Get-HTFeedbackKinds { return $script:FeedbackKinds }
+
+function New-HTFeedback {
+    # Treść propozycji albo zgłoszenia błędu: tytuł z przedrostkiem rodzaju i tekst do e-maila / schowka
+    param (
+        [ValidateSet('Feature', 'Bug')][string]$Kind = 'Feature',
+        [Parameter(Mandatory)][string]$Title,
+        [AllowEmptyString()][string]$Description = '',
+        [AllowEmptyString()][string]$Reason = '',
+        [AllowEmptyString()][string]$Module = '',
+        [AllowEmptyString()][string]$Version = "$($Global:AppVersion)"
+    )
+    $k = $script:FeedbackKinds[$Kind]
+    $clean = $Title.Trim()
+    # StartsWith zamiast -like: nawias kwadratowy w przedrostku to wzorzec znaków dla -like
+    if (-not $clean.StartsWith($k.Prefix, [System.StringComparison]::OrdinalIgnoreCase)) { $clean = "$($k.Prefix) $clean" }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add($clean)
+    $lines.Add('')
+    $lines.Add("Rodzaj: $($k.Title)")
+    if ($Module.Trim()) { $lines.Add("Moduł: $($Module.Trim())") }
+    if ($Version.Trim()) { $lines.Add("Wersja programu: $($Version.Trim())") }
+    $lines.Add('')
+    $lines.Add("$($k.Description)")
+    $lines.Add($(if ($Description.Trim()) { $Description.Trim() } else { '(brak opisu)' }))
+    if ($Reason.Trim()) { $lines.Add(''); $lines.Add("$($k.Reason)"); $lines.Add($Reason.Trim()) }
+    return [PSCustomObject]@{
+        Kind = $Kind; Title = $clean; Description = $Description.Trim(); Reason = $Reason.Trim(); Module = $Module.Trim(); Version = $Version.Trim()
+        Text = (($lines -join "`r`n") -replace "`r?`n", "`r`n")
+    }
+}
+
+function Get-HTFeedbackIssueUrl {
+    <#
+        Adres formularza nowego zgłoszenia na GitHubie z wypełnionymi polami (szablon rodzaju, tytuł, moduł, wersja,
+        opis). Pola dłuższe niż -MaxFieldLength są skracane (limit długości adresu) - wtedy Truncated = $true.
+    #>
+    param (
+        [Parameter(Mandatory)][object]$Feedback,
+        [string]$Repository = "$($Global:HTConfig.UpdateRepository)",
+        [ValidateRange(100, 6000)][int]$MaxFieldLength = 2500
+    )
+    if ($Repository -notmatch '^[\w.-]+/[\w.-]+$') { throw "Nieprawidłowe repozytorium GitHub: «$Repository» (Ustawienia › Aktualizacje)." }
+    $state = @{ Truncated = $false }
+    $cut = {
+        param([string]$Value)
+        if ($Value.Length -le $MaxFieldLength) { return $Value }
+        $state.Truncated = $true
+        return $Value.Substring(0, $MaxFieldLength) + "`n… (skrócono - pełny tekst jest w schowku)"
+    }
+    $fields = [ordered]@{
+        template    = $script:FeedbackKinds[[string]$Feedback.Kind].Template
+        title       = [string]$Feedback.Title
+        module      = [string]$Feedback.Module
+        version     = [string]$Feedback.Version
+        description = (& $cut ([string]$Feedback.Description))
+        reason      = (& $cut ([string]$Feedback.Reason))
+    }
+    $query = @(foreach ($k in $fields.Keys) { if ($fields[$k]) { "$k=$([uri]::EscapeDataString([string]$fields[$k]))" } }) -join '&'
+    return [PSCustomObject]@{ Url = "https://github.com/$Repository/issues/new?$query"; Truncated = $state.Truncated }
+}
+
+function ConvertTo-HTFeedbackHtml {
+    # Treść e-maila z propozycją albo zgłoszeniem (HTML z zakodowanym tekstem użytkownika)
+    param ([Parameter(Mandatory)][object]$Feedback, [switch]$WithDiagnostics)
+    $k = $script:FeedbackKinds[[string]$Feedback.Kind]
+    $enc = { param([string]$t) [System.Net.WebUtility]::HtmlEncode($t) -replace "`r?`n", '<br>' }
+    $rows = @(
+        "<tr><td style='color:#666;padding-right:12px'>Rodzaj</td><td>$(& $enc $k.Title)</td></tr>"
+        $(if ($Feedback.Module) { "<tr><td style='color:#666;padding-right:12px'>Moduł</td><td>$(& $enc $Feedback.Module)</td></tr>" })
+        $(if ($Feedback.Version) { "<tr><td style='color:#666;padding-right:12px'>Wersja programu</td><td>$(& $enc $Feedback.Version)</td></tr>" })
+    ) | Where-Object { $_ }
+    $html = "<div style='font-family:Segoe UI,Arial,sans-serif;font-size:14px'><h3 style='margin:0 0 8px 0'>$(& $enc $Feedback.Title)</h3><table>$($rows -join '')</table>"
+    $html += "<h4 style='margin:14px 0 4px 0'>$(& $enc $k.Description)</h4><p style='margin:0'>$(& $enc $(if ($Feedback.Description) { $Feedback.Description } else { '(brak opisu)' }))</p>"
+    if ($Feedback.Reason) { $html += "<h4 style='margin:14px 0 4px 0'>$(& $enc $k.Reason)</h4><p style='margin:0'>$(& $enc $Feedback.Reason)</p>" }
+    if ($WithDiagnostics) { $html += "<p style='color:#666;margin-top:14px'>W załączniku dane diagnostyczne z «Zgłoś problem» (wersje, połączenia, ostatnie błędy i dziennik).</p>" }
+    $html += "<p style='color:#999;font-size:12px;margin-top:14px'>Wysłano z Helpdesk Tools (Zaproponuj funkcję).</p></div>"
+    return $html
+}
+
+function Send-HTFeedbackMail {
+    # Propozycja albo zgłoszenie e-mailem z konta zalogowanego użytkownika (Mail.Send); -Diagnostics - załącznik .txt
+    param ([Parameter(Mandatory)][object]$Feedback, [Parameter(Mandatory)][string[]]$To, [AllowEmptyString()][string]$Diagnostics = '')
+    $attachments = @()
+    if ($Diagnostics) {
+        $bytes = [byte[]](@([System.Text.Encoding]::UTF8.GetPreamble()) + @([System.Text.Encoding]::UTF8.GetBytes($Diagnostics)))
+        $attachments = @(New-HTMailAttachment -Name "HelpdeskTools-dane-$(Get-Date -Format 'yyyyMMdd-HHmm').txt" -Bytes $bytes -ContentType 'text/plain')
+    }
+    Send-HTGraphMail -To $To -Subject "Helpdesk Tools: $($Feedback.Title)" -HtmlBody (ConvertTo-HTFeedbackHtml -Feedback $Feedback -WithDiagnostics:([bool]$Diagnostics)) -Attachments $attachments
+}
+#endregion
+
 #region Aktualizacja programu (GitHub)
 function Get-HTUpdateHeaders {
     $headers = @{ 'User-Agent' = 'HelpdeskTools'; 'Accept' = 'application/vnd.github+json' }

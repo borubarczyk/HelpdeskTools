@@ -240,6 +240,7 @@ function Show-HTToolsMenu {
         @{ Key = 'Sign'; Text = 'Podpisz skrypty programu'; Icon = 'EB95'; Description = 'Certyfikat podpisywania kodu (zasada wykonywania AllSigned)' }
         @{ Key = 'Shortcut'; Text = 'Skrót na pulpicie'; Icon = 'E8E5'; Description = 'Uruchamianie jako administrator, bez widocznego okna konsoli' }
         @{ Key = 'Teams'; Text = 'Test webhooka Teams'; Icon = 'E8F2'; Description = 'Wiadomość testowa na skonfigurowany kanał' }
+        @{ Key = 'Feedback'; Text = 'Zaproponuj funkcję albo zgłoś błąd'; Icon = 'E82F'; Description = 'Formularz na GitHubie, e-mail na adres z Ustawień albo tekst do schowka' }
     )
     switch ($choice) {
         'Tenants' { Show-HTModule -Key 'dash.tenants' }
@@ -247,11 +248,14 @@ function Show-HTToolsMenu {
         'Sign' { Invoke-HTSigningInteractive }
         'Shortcut' { New-HTShortcutInteractive }
         'Teams' { Test-HTTeamsWebhookInteractive }
+        'Feedback' { Show-HTFeedbackDialog }
     }
 }
 
 #region Polecenia palety (Ctrl+K)
 Register-HTPaletteAction -Text 'Dane do zgłoszenia problemu (wsparcie)' -Icon 'EBE8' -Description 'Wersje programu i modułów, system, połączenia, ostatnie błędy i dziennik - do skopiowania albo paczka ZIP' -Keywords 'support wsparcie błąd problem diagnostyka logi wersja moduły zgłoś' -Action { param($q) Show-HTSupportDialog }
+Register-HTPaletteAction -Text 'Zaproponuj funkcję' -Icon 'E82F' -Description 'Propozycja nowej funkcji: formularz na GitHubie, e-mail albo schowek' -Keywords 'feature request propozycja pomysł funkcja brakuje sugestia github issue' -Action { param($q) Show-HTFeedbackDialog }
+Register-HTPaletteAction -Text 'Zgłoś błąd programu' -Icon 'E82F' -Description 'Opis błędu e-mailem z danymi diagnostycznymi albo na GitHubie' -Keywords 'bug błąd zgłoszenie github issue' -Action { param($q) Show-HTFeedbackDialog -Kind 'Bug' }
 Register-HTPaletteAction -Text 'Podsumowanie do zgłoszenia' -Icon 'E8A5' -Description 'Operacje wykonane w tej sesji - tekst do ticketu' -Keywords 'ticket zgłoszenie podsumowanie raport' -Action { param($q) Show-HTOperationSummaryDialog }
 Register-HTPaletteAction -Text 'Podsumowanie do zgłoszenia' -Icon 'E8A5' -Description 'Operacje dotyczące wpisanego obiektu' -NeedsQuery -Action { param($q) Show-HTOperationSummaryDialog -Object $q }
 Register-HTPaletteAction -Text 'Przełącz tenant' -Icon 'E8AB' -Description 'Microsoft 365, Exchange i SharePoint z innym zapisanym tenantem (GDAP)' -Keywords 'gdap klient tenant profil' -Action { param($q) Show-HTTenantSwitch }

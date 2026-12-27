@@ -70,6 +70,8 @@ function Get-HTDefaultConfig {
         AutomationCertificateThumbprint = ""
         AutomationOrganization    = ""
         ReportSender              = ""
+        # Adres do propozycji funkcji i zgłoszeń błędów z programu («Zaproponuj funkcję» - wysyłka e-mailem)
+        FeedbackEmail             = ""
         # Microsoft Defender for Endpoint (izolacja urządzeń) - rejestracja aplikacji z uprawnieniami WindowsDefenderATP
         DefenderClientId          = ""
         # Szczegółowy dziennik diagnostyczny (zapytania Graph, łączenie, moduły, stos błędów)

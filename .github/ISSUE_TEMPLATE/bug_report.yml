@@ -1,0 +1,33 @@
+name: Błąd
+description: Coś w Helpdesk Tools nie działa albo działa inaczej, niż powinno
+title: "[Błąd] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Repozytorium jest **publiczne** - nie wklejaj danych z «Zgłoś problem» (zawierają nazwy tenantu, kont i ścieżki).
+        Pełne dane diagnostyczne wyślij e-mailem z programu: «Zaproponuj funkcję» › rodzaj «Błąd» › wysyłka e-mailem z załącznikiem.
+  - type: input
+    id: module
+    attributes:
+      label: Moduł
+      description: Przestrzeń i moduł programu, w którym wystąpił błąd.
+      placeholder: Microsoft 365 › Struktura OneDrive
+  - type: textarea
+    id: description
+    attributes:
+      label: Co się dzieje?
+      description: Komunikat błędu (bez nazw kont i tenantu) i co program zrobił.
+    validations:
+      required: true
+  - type: textarea
+    id: reason
+    attributes:
+      label: Kroki i czego oczekiwałeś
+      description: Co kliknąłeś po kolei i jaki wynik powinien być.
+  - type: input
+    id: version
+    attributes:
+      label: Wersja programu
+      placeholder: "3.21.0"

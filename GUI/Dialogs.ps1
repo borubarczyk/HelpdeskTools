@@ -237,6 +237,7 @@ function Show-HTSettingsDialog {
             )
         }
         @{ Name = 'ReportSender'; Label = 'Skrzynka nadawcy raportów zaplanowanych'; Default = $cfg.ReportSender; Validation = 'Email'; Hint = 'Raporty bez zalogowanego użytkownika (HelpdeskToolsRunner.ps1) są wysyłane z tej skrzynki. Wyniki z okna programu - z Twojej skrzynki.' }
+        @{ Name = 'FeedbackEmail'; Label = 'Adres do propozycji funkcji i zgłoszeń błędów'; Default = $cfg.FeedbackEmail; Validation = 'Email'; Hint = '«Zaproponuj funkcję» (pasek dziennika) wysyła tu propozycje i zgłoszenia z Twojej skrzynki (Mail.Send), opcjonalnie z danymi z «Zgłoś problem». Adres jest zapisany tylko w konfiguracji na tym komputerze.' }
         @{ Type = 'Header'; Label = 'Automatyzacja i Defender'; Icon = 'E823'; Hint = 'Aplikacja do pracy bez użytkownika (raporty zaplanowane, zadania) i izolacja urządzeń.' }
         @{ Name = 'AutomationClientId'; Label = 'Aplikacja automatyzacji: Client ID'; Default = $cfg.AutomationClientId; Validation = 'Guid'; Hint = 'Utworzysz ją w przestrzeni «Zadania» > Raporty zaplanowane > «Utwórz aplikację automatyzacji».' }
         @{ Name = 'AutomationTenantId'; Label = 'Aplikacja automatyzacji: Tenant ID'; Default = $cfg.AutomationTenantId }

@@ -1,0 +1,33 @@
+name: Propozycja funkcji
+description: Czego brakuje w Helpdesk Tools - nowa funkcja albo zmiana istniejącej
+title: "[Funkcja] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Repozytorium jest **publiczne** - nie wpisuj nazw tenantów, kont, adresów e-mail ani danych klientów.
+        Ten formularz można też wypełnić z programu: «Zaproponuj funkcję» na pasku dziennika (wersja i moduł uzupełnią się same).
+  - type: input
+    id: module
+    attributes:
+      label: Moduł
+      description: Przestrzeń i moduł programu, którego dotyczy propozycja, albo «nowy».
+      placeholder: Microsoft 365 › Struktura OneDrive
+  - type: textarea
+    id: description
+    attributes:
+      label: Co chcesz zrobić?
+      description: Zadanie z punktu widzenia helpdesku - co chcesz kliknąć i jaki wynik zobaczyć.
+    validations:
+      required: true
+  - type: textarea
+    id: reason
+    attributes:
+      label: Po co i jak to robisz teraz?
+      description: Jak często, ile czasu zajmuje dziś (np. ręcznie w portalu), kogo dotyczy.
+  - type: input
+    id: version
+    attributes:
+      label: Wersja programu
+      placeholder: "3.21.0"

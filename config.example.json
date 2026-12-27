@@ -69,6 +69,7 @@
   "AutomationCertificateThumbprint": "",
   "AutomationOrganization": "",
   "ReportSender": "",
+  "FeedbackEmail": "",
   "DefenderClientId": "",
   "DebugLogging": false,
   "ShowSystemMailboxes": false,
