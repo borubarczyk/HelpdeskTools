@@ -9,6 +9,8 @@ $script:Exact = New-Object 'System.Collections.Generic.Dictionary[string,string]
 $script:Patterns = New-Object System.Collections.Generic.List[object]
 $script:Cache = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::Ordinal)
 $script:Missing = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+# Teksty już przetłumaczone (wartości słownika) - przy ponownym przejściu drzewa kontrolek zostają bez zmian
+$script:Translated = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
 
 function Get-HTLanguages {
     # Dostępne języki: polski i słowniki z folderu Lang (pole «name» w pliku)
@@ -79,7 +81,7 @@ function Initialize-HTLocalization {
     [CmdletBinding()]
     param([string]$Language = 'pl', [string]$Directory = '')
     if ($Directory) { $script:LanguageDirectory = $Directory }
-    $script:Exact.Clear(); $script:Patterns.Clear(); $script:Cache.Clear(); $script:Missing.Clear()
+    $script:Exact.Clear(); $script:Patterns.Clear(); $script:Cache.Clear(); $script:Missing.Clear(); $script:Translated.Clear()
     $code = ([string]$Language).Trim().ToLowerInvariant()
     $script:Language = 'pl'
     if (-not $code -or $code -eq 'pl') { return 'pl' }
@@ -88,6 +90,7 @@ function Initialize-HTLocalization {
     try { $texts = Import-HTTranslationDictionary -Path $path }
     catch { Write-Warning "Słownik języka «$code»: $($_.Exception.Message) - interfejs po polsku."; return 'pl' }
     foreach ($k in $texts.Keys) {
+        if ($texts[$k] -notmatch '\{\d\}') { [void]$script:Translated.Add($texts[$k].Trim()) }
         if ($k -match '\{\d\}') { $p = ConvertTo-HTTranslationPattern -Key $k; $p | Add-Member -NotePropertyName Template -NotePropertyValue $texts[$k]; $script:Patterns.Add($p) }
         else { $script:Exact[$k] = $texts[$k] }
     }
@@ -127,6 +130,8 @@ function ConvertTo-HTLocalText {
     if ($script:Language -eq 'pl' -or [string]::IsNullOrWhiteSpace($Text)) { return $Text }
     $cached = $null
     if ($Depth -eq 0 -and $script:Cache.TryGetValue($Text, [ref]$cached)) { return $cached }
+    # Bez słów (liczby, znaki) albo tekst już przetłumaczony - bez zmian (i bez wpisu na listę brakujących)
+    if ($Depth -eq 0 -and ((Test-HTNeutralText $Text) -or ($script:Translated.Contains($Text.Trim()) -and -not $script:Exact.ContainsKey($Text.Trim())))) { return $Text }
     $result = Get-HTExactText $Text
     $complete = $null -ne $result
     if (-not $complete -and $Depth -lt 3) {

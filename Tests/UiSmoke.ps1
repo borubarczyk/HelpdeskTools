@@ -291,7 +291,7 @@ try {
     if (-not @(Get-HTPaletteItems -Query 'licenses').Count) { $failures.Add('Język angielski: paleta nie znajduje modułów po angielsku («licenses»).') }
     $enMissing = @(Get-HTMissingTranslations)
     Write-Host "Język angielski: zbudowano modułów: $enBuilt; wyświetlonych tekstów bez tłumaczenia: $($enMissing.Count)"
-    foreach ($t in @($enMissing | Select-Object -First 40)) { Write-Host "  bez tłumaczenia: $t" }
+    foreach ($t in @($enMissing | Select-Object -First 400)) { Write-Host "  bez tłumaczenia: $t" }
 }
 catch { $failures.Add("Język angielski: $($_.Exception.Message)") }
 finally { Initialize-HTLocalization -Language 'pl' | Out-Null }
