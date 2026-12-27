@@ -16,7 +16,7 @@
 param([string]$Language = 'en', [switch]$Report, [string]$Root = (Split-Path -Parent $PSScriptRoot))
 
 $ErrorActionPreference = 'Stop'
-$paramNames = @('Text', 'Title', 'Description', 'Label', 'ToolTip', 'Placeholder', 'Hint', 'Subtitle', 'OkText', 'CancelText', 'ConfirmText', 'Message', 'Prompt', 'EmptyText', 'DaysLabel', 'Category', 'Confirm', 'Feature')
+$paramNames = @('Text', 'Title', 'Description', 'Label', 'ToolTip', 'Placeholder', 'Hint', 'Subtitle', 'OkText', 'CancelText', 'ConfirmText', 'Message', 'Prompt', 'EmptyText', 'DaysLabel', 'Category', 'Confirm', 'Feature', 'Items', 'Options')
 $nameCommands = @('Invoke-HTQuery', 'Invoke-HTTargetQuery', 'Invoke-HTTargetAction', 'Invoke-HTRowAction', 'Confirm-HTChange')
 $firstArgCommands = @('Show-HTToast', 'Show-HTWarning', 'Show-HTError', 'Show-HTMessage', 'Set-HTStatus', 'Show-HTConfirm', 'ConvertTo-HTLocalText', 'New-HTDialogText')
 $hashKeys = @('Label', 'Hint', 'Text', 'Description', 'Title', 'ToolTip', 'Placeholder', 'Prompt', 'OkText', 'Tip')
@@ -29,7 +29,7 @@ function Add-HTCandidate {
     param([string]$Value)
     if (-not $Value) { return }
     $v = $Value.Trim()
-    if ($v.Length -lt 2 -or $v -notmatch '\p{L}{2}') { return }
+    if ($v.Length -lt 2 -or $v -notmatch '\p{L}{2}' -or $v -in 'Keys', 'Values', 'Count') { return }
     if ($v -match '^[\w.-]+$' -and $v -cnotmatch '[ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]' -and $v -notmatch '^[A-ZĄĆĘŁŃÓŚŹŻ][a-ząćęłńóśźż]+$') { return }   # identyfikatory (klucze, nazwy poleceń)
     if ($v -match '^(https?://|[A-Z]:\\|\$|E[0-9A-F]{3}$)') { return }
     [void]$script:texts.Add($v)
@@ -91,7 +91,7 @@ foreach ($f in $files) {
             $el = $els[$i]
             if ($el -is [System.Management.Automation.Language.CommandParameterAst]) {
                 $arg = if ($el.Argument) { $el.Argument } elseif ($i + 1 -lt $els.Count) { $els[$i + 1] } else { $null }
-                $take = $paramNames -contains $el.ParameterName -or ($el.ParameterName -eq 'Name' -and $nameCommands -contains $name) -or ($el.ParameterName -eq 'Categories')
+                $take = $paramNames -contains $el.ParameterName -or ($el.ParameterName -eq 'Name' -and $nameCommands -contains $name) -or ($el.ParameterName -in 'Categories', 'Items', 'Options')
                 if (-not $take -or -not $arg) { continue }
                 if ($arg -is [System.Management.Automation.Language.ArrayExpressionAst] -or $arg -is [System.Management.Automation.Language.ArrayLiteralAst]) {
                     foreach ($s in $arg.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)) { Add-HTCandidate $s.Value }
@@ -114,6 +114,8 @@ foreach ($f in $files) {
         }
     }
     foreach ($a in $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
+        # Opisy modułów w zmiennych ($script:NewSiteDescription = '…')
+        if ($a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $a.Left.VariablePath.UserPath -match 'Description$' -and $a.Right -is [System.Management.Automation.Language.CommandExpressionAst]) { Add-HTCandidate (Get-HTStringTemplate $a.Right.Expression) }
         if ($a.Left -isnot [System.Management.Automation.Language.MemberExpressionAst]) { continue }
         $member = [string]$a.Left.Member.Extent.Text
         if ($assignProps -notcontains $member) { continue }
@@ -141,16 +143,17 @@ if (Test-Path -LiteralPath $path) {
     $data = Read-HTTranslationFile -Path $path
     if ($data.Language) { $meta.language = $data.Language }
     if ($data.Name) { $meta.name = $data.Name }
-    foreach ($k in $data.Texts.Keys) { $existing[$k] = [string]$data.Texts[$k] }
+    foreach ($pair in $data.Texts.GetEnumerator()) { $existing[$pair.Key] = [string]$pair.Value }
 }
 $merged = New-Object 'System.Collections.Generic.SortedDictionary[string,string]' ([System.StringComparer]::Ordinal)
-foreach ($k in $existing.Keys) { $merged[$k] = $existing[$k] }
+# GetEnumerator zamiast .Keys / .Values - klucz «Keys» albo «Values» przesłoniłby właściwość słownika
+foreach ($pair in $existing.GetEnumerator()) { $merged[$pair.Key] = $pair.Value }
 $added = 0
 foreach ($t in $texts) { if (-not $merged.ContainsKey($t)) { $merged[$t] = ''; $added++ } }
-$translated = @($merged.Values | Where-Object { $_ }).Count
-$total = $merged.Count
+$translated = @($merged.GetEnumerator() | Where-Object { $_.Value }).Count
+$total = $merged.get_Count()
 Write-Host ("Tekstów w kodzie: {0}, w słowniku: {1} (nowych: {2}), przetłumaczonych: {3} ({4:N0}%)" -f $texts.Count, $total, $added, $translated, $(if ($total) { 100 * $translated / $total } else { 0 }))
-if ($Report) { $merged.Keys | Where-Object { -not $merged[$_] } | ForEach-Object { $_ }; return }
+if ($Report) { $merged.GetEnumerator() | Where-Object { -not $_.Value } | ForEach-Object { $_.Key }; return }
 # Zapis przez Utf8JsonWriter (ConvertTo-Json gubi klucze różniące się tylko wielkością liter)
 $options = [System.Text.Json.JsonWriterOptions]@{ Indented = $true; Encoder = [System.Text.Encodings.Web.JavaScriptEncoder]::UnsafeRelaxedJsonEscaping }
 $stream = [System.IO.MemoryStream]::new()
@@ -159,7 +162,7 @@ $writer.WriteStartObject()
 $writer.WriteString('language', [string]$meta.language)
 $writer.WriteString('name', [string]$meta.name)
 $writer.WriteStartObject('texts')
-foreach ($k in $merged.Keys) { $writer.WriteString([string]$k, [string]$merged[$k]) }
+foreach ($pair in $merged.GetEnumerator()) { $writer.WriteString([string]$pair.Key, [string]$pair.Value) }
 $writer.WriteEndObject()
 $writer.WriteEndObject()
 $writer.Flush()

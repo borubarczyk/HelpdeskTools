@@ -11,6 +11,8 @@ $script:Cache = New-Object 'System.Collections.Generic.Dictionary[string,string]
 $script:Missing = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
 # Teksty już przetłumaczone (wartości słownika) - przy ponownym przejściu drzewa kontrolek zostają bez zmian
 $script:Translated = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+# Teksty pisane wielkimi literami (nagłówki): WIELKI TEKST POLSKI -> WIELKIE TŁUMACZENIE
+$script:Upper = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::Ordinal)
 
 function Get-HTLanguages {
     # Dostępne języki: polski i słowniki z folderu Lang (pole «name» w pliku)
@@ -53,7 +55,8 @@ function Import-HTTranslationDictionary {
     param([Parameter(Mandatory)][string]$Path)
     $all = (Read-HTTranslationFile -Path $Path).Texts
     $texts = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::Ordinal)
-    foreach ($k in $all.Keys) { if ($all[$k]) { $texts[$k] = $all[$k] } }
+    # GetEnumerator zamiast .Keys - klucz «Keys» albo «Values» w słowniku przesłoniłby właściwość
+    foreach ($pair in $all.GetEnumerator()) { if ($pair.Value) { $texts[$pair.Key] = $pair.Value } }
     return $texts
 }
 
@@ -81,7 +84,7 @@ function Initialize-HTLocalization {
     [CmdletBinding()]
     param([string]$Language = 'pl', [string]$Directory = '')
     if ($Directory) { $script:LanguageDirectory = $Directory }
-    $script:Exact.Clear(); $script:Patterns.Clear(); $script:Cache.Clear(); $script:Missing.Clear(); $script:Translated.Clear()
+    $script:Exact.Clear(); $script:Patterns.Clear(); $script:Cache.Clear(); $script:Missing.Clear(); $script:Translated.Clear(); $script:Upper.Clear()
     $code = ([string]$Language).Trim().ToLowerInvariant()
     $script:Language = 'pl'
     if (-not $code -or $code -eq 'pl') { return 'pl' }
@@ -89,10 +92,16 @@ function Initialize-HTLocalization {
     if (-not (Test-Path -LiteralPath $path)) { Write-Warning "Brak słownika języka «$code» ($path) - interfejs po polsku."; return 'pl' }
     try { $texts = Import-HTTranslationDictionary -Path $path }
     catch { Write-Warning "Słownik języka «$code»: $($_.Exception.Message) - interfejs po polsku."; return 'pl' }
-    foreach ($k in $texts.Keys) {
-        if ($texts[$k] -notmatch '\{\d\}') { [void]$script:Translated.Add($texts[$k].Trim()) }
-        if ($k -match '\{\d\}') { $p = ConvertTo-HTTranslationPattern -Key $k; $p | Add-Member -NotePropertyName Template -NotePropertyValue $texts[$k]; $script:Patterns.Add($p) }
-        else { $script:Exact[$k] = $texts[$k] }
+    foreach ($pair in $texts.GetEnumerator()) {
+        $k = [string]$pair.Key
+        $v = [string]$pair.Value
+        if ($v -notmatch '\{\d\}') {
+            [void]$script:Translated.Add($v.Trim())
+            [void]$script:Translated.Add($v.Trim().ToUpperInvariant())
+            $script:Upper[$k.ToUpperInvariant()] = $v.ToUpperInvariant()
+        }
+        if ($k -match '\{\d\}') { $p = ConvertTo-HTTranslationPattern -Key $k; $p | Add-Member -NotePropertyName Template -NotePropertyValue $v; $script:Patterns.Add($p) }
+        else { $script:Exact[$k] = $v }
     }
     # Najpierw dłuższe wzorce (bardziej szczegółowe), potem krótsze
     $sorted = @($script:Patterns | Sort-Object -Property Length -Descending)
@@ -103,13 +112,18 @@ function Initialize-HTLocalization {
 }
 
 function Get-HTExactText {
-    # Tłumaczenie dokładne (z zachowaniem spacji na początku i końcu) albo $null
+    # Tłumaczenie dokładne (z zachowaniem spacji na początku i końcu, także tekst bez «…» / z «…» i WIELKIMI literami) albo $null
     param([AllowNull()][AllowEmptyString()][string]$Text)
     if (-not $Text) { return $null }
     $value = $null
     if ($script:Exact.TryGetValue($Text, [ref]$value)) { return $value }
     $trim = $Text.Trim()
-    if ($trim -ne $Text -and $trim -and $script:Exact.TryGetValue($trim, [ref]$value)) { return $Text.Replace($trim, $value) }
+    if (-not $trim) { return $null }
+    if ($trim -ne $Text -and $script:Exact.TryGetValue($trim, [ref]$value)) { return $Text.Replace($trim, $value) }
+    # Nazwa przycisku w podpowiedzi bywa bez «…» (Edytuj…  ->  «Edytuj - na wierszach…»)
+    if ($trim.EndsWith('…')) { if ($script:Exact.TryGetValue($trim.Substring(0, $trim.Length - 1), [ref]$value)) { return $Text.Replace($trim, $value + '…') } }
+    elseif ($script:Exact.TryGetValue($trim + '…', [ref]$value) -and $value.EndsWith('…')) { return $Text.Replace($trim, $value.Substring(0, $value.Length - 1)) }
+    if ($trim -ceq $trim.ToUpperInvariant() -and $script:Upper.TryGetValue($trim, [ref]$value)) { return $Text.Replace($trim, $value) }
     return $null
 }
 
@@ -117,7 +131,7 @@ function Test-HTNeutralText {
     # Fragment bez słów do tłumaczenia (liczby, daty, adresy, identyfikatory) - wstawiony bez zmian
     param([AllowNull()][AllowEmptyString()][string]$Text)
     $t = ([string]$Text).Trim()
-    return (-not $t -or $t -notmatch '\p{L}{2}' -or $t -match '^[\w.+-]+@[\w.-]+$' -or $t -match '^(https?://|[A-Za-z]:\\|\\\\)')
+    return (-not $t -or $t -notmatch '\p{L}{2}' -or $t -match '^[\w.+-]+@[\w.-]+$' -or $t -match '^[\w.-]+\\[\w.$-]+$' -or $t -match '^(https?://|[A-Za-z]:\\|\\\\)')
 }
 
 function ConvertTo-HTLocalText {
@@ -148,7 +162,7 @@ function ConvertTo-HTLocalText {
                 $translated = $part
                 if (-not (Test-HTNeutralText $part)) {
                     $translated = ConvertTo-HTLocalText -Text $part -Depth ($Depth + 1)
-                    if ($translated -ceq $part) { $all = $false }
+                    if ($translated -ceq $part -and -not $script:Translated.Contains($part.Trim())) { $all = $false }
                 }
                 $out = $out.Replace("{$($p.Order[$g])}", $translated)
             }
@@ -173,7 +187,11 @@ function ConvertTo-HTLocalText {
         if ($Depth -eq 0) { [void]$script:Missing.Add($Text.Trim()) }
         $result = $Text
     }
-    if ($Depth -eq 0) { $script:Cache[$Text] = $result }
+    if ($Depth -eq 0) {
+        $script:Cache[$Text] = $result
+        # Wynik tłumaczenia - przy kolejnym przejściu drzewa kontrolek bez zmian
+        if ($result -cne $Text) { [void]$script:Translated.Add($result.Trim()); $script:Cache[$result] = $result }
+    }
     return $result
 }
 
