@@ -34,6 +34,7 @@
   "InactiveDays": 90,
   "AadSyncServer": "",
   "ConfirmBeforeClose": true,
+  "Language": "pl",
   "ShowOnPremises": false,
   "BackgroundQueries": true,
   "NotifyLongOperationsSeconds": 20,

@@ -58,6 +58,8 @@ Pliki programu (jak w Domain Ops):
 
 Układ jak w Domain Ops: ciemny motyw, Segoe UI, ikony Segoe Fluent Icons / MDL2.
 
+**Język interfejsu - polski albo angielski (English)**: Ustawienia > Aplikacja > «Język interfejsu» (po zmianie program uruchamia się ponownie) albo na jedną sesję parametrem `-Language en` (`pwsh -File .\HelpdeskTools.ps1 -Language en`). Tłumaczone są nawigacja, nazwy i opisy modułów, przyciski, pola, menu, okna i komunikaty, powiadomienia, pasek stanu, paleta `Ctrl+K` (wyszukuje po polsku i po angielsku) i nagłówki kolumn tabel. Na razie po polsku zostają: wartości w tabelach (np. «Tak», «Błąd»), pozycje list rozwijanych, wpisy dziennika, nagłówki w plikach eksportu oraz nazwy w autoteście. Słownik to plik [`Lang/en.json`](Lang/en.json) (tekst polski -> tłumaczenie; teksty z liczbami i nazwami jako wzorce `{0}`). Kolejny język to kolejny plik w folderze `Lang` (np. `de.json`). Uzupełnianie: `pwsh -File .\Tools\Update-HTTranslations.ps1` dopisuje do słownika nowe teksty z kodu z pustym tłumaczeniem i podaje pokrycie (`-Report` - tylko lista brakujących); tekst bez tłumaczenia jest pokazywany po polsku.
+
 - **Nagłówek**: logo, przełącznik **przestrzeni roboczych** (Pulpit, Microsoft 365, Bezpieczeństwo, Exchange, Intune, Witryny, SharePoint, Zadania; po włączeniu funkcji lokalnych także Użytkownicy / Komputery / Grupy AD) oraz przyciski połączeń z kropką stanu i nazwą tenantu, wyszukiwanie (Ctrl+K), blokada, generator haseł i ustawienia.
 - **Paleta poleceń (`Ctrl+K`)**: szybkie przejście do dowolnego modułu po nazwie lub opisie, ulubione i ostatnio otwierane moduły, polecenia z wpisanym tekstem (np. «Wizytówka użytkownika: jan», «Diagnoza logowania: jan@firma.pl», «Historia obiektu: …», «Szukaj w dzienniku: …»), przełączenie tenantu, podsumowanie do zgłoszenia, aktualizacja. Gwiazdka przy module (prawy przycisk w nawigacji) - ulubione.
 - **Trzy etapy przy zmianach** (we wszystkich modułach): (1) zakres - obiekty zaznaczone na liście po lewej, (2) **sprawdzenie stanu** - niebieski przycisk na początku modułu («Sprawdź stan», «Pobierz informacje», «Pokaż…»; to także akcja `F5`), (3) **zmiana** - przyciski wykonywane na **wierszach zaznaczonych w wynikach**, a bez zaznaczenia w wynikach - na obiektach z listy po lewej. Okno potwierdzenia pokazuje, skąd wzięto obiekty. `F5` nigdy nie uruchamia zmiany. Przyciski zmian są też w menu prawego przycisku na wierszach («… - zaznaczone (N)»). **Kolory**: niebieski - odczyt, **zielony - dodawanie i tworzenie** (nowe konto, grupa, skrzynka, witryna; dodanie członków, uprawnień, licencji, aliasu, metody; przywrócenie usuniętego), **czerwony - zmiana i usuwanie**. Układ: u góry odczyt i dodawanie, niżej osobny wiersz zmian (usuwanie na końcu).
@@ -204,6 +206,7 @@ Plik `%APPDATA%\HelpdeskTools\config.json` (brakujące klucze są uzupełniane a
   "LoginTimeoutMinutes": 5,
   "AutoLockMinutes": 15,
   "ConfirmBeforeClose": true,
+  "Language": "pl",
   "ShowOnPremises": false,
   "BackgroundQueries": true,
   "NotifyLongOperationsSeconds": 20,
@@ -224,7 +227,7 @@ Plik `%APPDATA%\HelpdeskTools\config.json` (brakujące klucze są uzupełniane a
 }
 ```
 
-Ustawienia można edytować w oknie **Ustawienia** (ikona koła zębatego) - sekcje po lewej stronie (Aplikacja, Bezpieczeństwo, Hasła, Microsoft 365 i Exchange, SharePoint, Teams i e-mail, Automatyzacja i Defender, Aktualizacje, Funkcje lokalne); przyciski akcji (zmiana PIN-u, MFA, profile tenantów, test webhooka, aktualizacja, skrót, podpisywanie skryptów) są w swoich sekcjach. Błąd w polu przełącza na sekcję z tym polem. `InactiveDays` - domyślny próg raportów nieaktywności, `AadSyncServer` - serwer Microsoft Entra Connect, `LoginTimeoutMinutes` - po ilu minutach oczekiwanie na logowanie w przeglądarce jest anulowane, `AutoLockMinutes` - automatyczna blokada po bezczynności (0 = wyłączona). Klucze `PinHash`/`PinSalt`/`PinLength` zawierają skrót PIN-u (PBKDF2), nie sam PIN. Konta MFA są w osobnym pliku `Mfa.json` (klucze, skróty PIN-ów kont dodatkowych i ich uprawnienia zaszyfrowane DPAPI); zarządza się nimi w Ustawieniach > «MFA». Po aktualizacji programu do konfiguracji są automatycznie dopisywane nowe uprawnienia Graph. Pełną listę domyślnych kluczy zawiera plik [`config.example.json`](config.example.json). `LogPasswordGeneration` zapisuje hasła w logu w postaci jawnej - pozostaw tę opcję wyłączoną. `ShowOnPremises` - przestrzenie i przycisk Active Directory; `BackgroundQueries` - zapytania Microsoft 365 w tle; `TeamsWebhookProtected` i `UpdateTokenProtected` - adres webhooka i token GitHub zaszyfrowane DPAPI (ustawiane w oknie Ustawienia); `Automation*` i `ReportSender` - aplikacja automatyzacji i skrzynka nadawcy raportów zaplanowanych; `FeedbackEmail` - adres, na który «Zaproponuj funkcję» wysyła propozycje i zgłoszenia błędów (zapisany tylko w konfiguracji na tym komputerze); `DefenderClientId` - aplikacja do izolacji urządzeń. Uprawnienia Graph potrzebne nowym funkcjom (np. Policy.Read.All, Application.Read.All, SecurityAlert.ReadWrite.All) program proponuje dodać przy pierwszym użyciu funkcji.
+Ustawienia można edytować w oknie **Ustawienia** (ikona koła zębatego) - sekcje po lewej stronie (Aplikacja, Bezpieczeństwo, Hasła, Microsoft 365 i Exchange, SharePoint, Teams i e-mail, Automatyzacja i Defender, Aktualizacje, Funkcje lokalne); przyciski akcji (zmiana PIN-u, MFA, profile tenantów, test webhooka, aktualizacja, skrót, podpisywanie skryptów) są w swoich sekcjach. Błąd w polu przełącza na sekcję z tym polem. `InactiveDays` - domyślny próg raportów nieaktywności, `AadSyncServer` - serwer Microsoft Entra Connect, `LoginTimeoutMinutes` - po ilu minutach oczekiwanie na logowanie w przeglądarce jest anulowane, `AutoLockMinutes` - automatyczna blokada po bezczynności (0 = wyłączona). Klucze `PinHash`/`PinSalt`/`PinLength` zawierają skrót PIN-u (PBKDF2), nie sam PIN. Konta MFA są w osobnym pliku `Mfa.json` (klucze, skróty PIN-ów kont dodatkowych i ich uprawnienia zaszyfrowane DPAPI); zarządza się nimi w Ustawieniach > «MFA». Po aktualizacji programu do konfiguracji są automatycznie dopisywane nowe uprawnienia Graph. Pełną listę domyślnych kluczy zawiera plik [`config.example.json`](config.example.json). `LogPasswordGeneration` zapisuje hasła w logu w postaci jawnej - pozostaw tę opcję wyłączoną. `Language` - język interfejsu (`pl`, `en`; po ponownym uruchomieniu); `ShowOnPremises` - przestrzenie i przycisk Active Directory; `BackgroundQueries` - zapytania Microsoft 365 w tle; `TeamsWebhookProtected` i `UpdateTokenProtected` - adres webhooka i token GitHub zaszyfrowane DPAPI (ustawiane w oknie Ustawienia); `Automation*` i `ReportSender` - aplikacja automatyzacji i skrzynka nadawcy raportów zaplanowanych; `FeedbackEmail` - adres, na który «Zaproponuj funkcję» wysyła propozycje i zgłoszenia błędów (zapisany tylko w konfiguracji na tym komputerze); `DefenderClientId` - aplikacja do izolacji urządzeń. Uprawnienia Graph potrzebne nowym funkcjom (np. Policy.Read.All, Application.Read.All, SecurityAlert.ReadWrite.All) program proponuje dodać przy pierwszym użyciu funkcji.
 
 ## Struktura projektu
 
@@ -240,6 +243,7 @@ Modules/
   AccountBackup.psm1           Kopia ustawień konta przed offboardingiem (JSON) i plan przywrócenia konta
   UiState.psm1                 Zapamiętany układ: ulubione, ostatnie moduły, kolumny, widoki filtrów, okno
   ColumnFilters.psm1           Filtry kolumn tabeli wyników (logika autofiltru)
+  Localization.psm1            Język interfejsu: słownik Lang/<język>.json, wzorce {0}, tłumaczenie okien i modułów
   ExtraColumns.psm1            Dodatkowe kolumny z danymi obiektu (źródła M365, Exchange, AD, Intune; dopasowanie wierszy)
   Reports.psm1                 Raporty HTML z tabel wyników, wizytówka użytkownika
   Excel.psm1                   Eksport do Excela (.xlsx, OpenXML bez Excela)
@@ -281,6 +285,8 @@ HelpdeskToolsRunner.ps1        Raporty, zadania i migawki bez okna (Harmonogram 
 Plugins/                       Wtyczki (*.ps1) - przykład i opis
 Resources/Icons/               Ikony
 Tests/                         Testy Pester, kontrola statyczna, test interfejsu (UiSmoke.ps1), Invoke-HTTests.ps1 - wszystkie naraz
+Lang/                          Słowniki tłumaczeń interfejsu (en.json - angielski)
+Tools/                         Update-HTTranslations.ps1 - teksty interfejsu z kodu do słownika tłumaczeń
 .github/workflows/tests.yml    CI: Pester, PSScriptAnalyzer i test interfejsu na Windows
 ```
 

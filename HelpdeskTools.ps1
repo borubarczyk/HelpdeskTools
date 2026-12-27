@@ -25,7 +25,10 @@
 param (
     [ValidateSet("", "Exchange", "Graph", "SharePoint")]
     [string]$Connect = "",
-    [switch]$HideConsole
+    [switch]$HideConsole,
+    # Język interfejsu na tę sesję (pl, en); bez parametru - z Ustawień (Aplikacja > Język interfejsu)
+    [ValidatePattern('^([a-z]{2})?$')]
+    [string]$Language = ""
 )
 
 $ErrorActionPreference = "Continue"
@@ -60,7 +63,7 @@ if ($HideConsole) {
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
 
 # Zmienne globalne
-$Global:AppVersion = "3.21.0"
+$Global:AppVersion = "3.22.0"
 $Global:HTScriptPath = $PSCommandPath
 $Global:HTRestarting = $false
 $Global:ConfigDir = Join-Path -Path $env:APPDATA -ChildPath "HelpdeskTools"
@@ -82,12 +85,18 @@ $Global:IsModuleActiveDirectoryLoaded = $false
 $Global:DefaultSharepointSite = $null
 $Global:ShowNotifications = $true
 $Global:ShowOnPremises = $false
+$Global:HTLanguage = 'pl'
 
-# Funkcje lokalne (Active Directory) są ukryte, dopóki nie zostaną włączone w Ustawieniach - odczyt przed zbudowaniem interfejsu
+# Funkcje lokalne (Active Directory) i język interfejsu - odczyt przed zbudowaniem interfejsu
 if (Test-Path -LiteralPath $Global:ConfigPath) {
-    try { $Global:ShowOnPremises = [bool]((Get-Content -Raw -LiteralPath $Global:ConfigPath -Encoding utf8 | ConvertFrom-Json -ErrorAction Stop).ShowOnPremises) }
+    try {
+        $preConfig = Get-Content -Raw -LiteralPath $Global:ConfigPath -Encoding utf8 | ConvertFrom-Json -ErrorAction Stop
+        $Global:ShowOnPremises = [bool]$preConfig.ShowOnPremises
+        if ($preConfig.Language) { $Global:HTLanguage = [string]$preConfig.Language }
+    }
     catch { Write-Verbose "Wstępny odczyt konfiguracji: $_" }
 }
+if ($Language) { $Global:HTLanguage = $Language }
 
 # Import modułów (kolejność: najpierw moduły bazowe)
 $moduleNames = @(
@@ -101,6 +110,7 @@ $moduleNames = @(
     "UiState",
     "ColumnFilters",
     "ExtraColumns",
+    "Localization",
     "Reports",
     "Excel",
     "Integrations",
@@ -135,6 +145,9 @@ foreach ($moduleName in $moduleNames) {
         Write-Warning "Moduł nie znaleziony: $path"
     }
 }
+
+# Język interfejsu (słownik Lang/<język>.json) - przed zbudowaniem okien
+$Global:HTLanguage = Initialize-HTLocalization -Language $Global:HTLanguage
 
 # Dziennik operacji w oknie (wpisy sprzed utworzenia okna też trafią do panelu)
 Register-HTLogSink -ScriptBlock { param($entry) Add-HTLogItem -Entry $entry }
@@ -183,6 +196,8 @@ try {
     $window = New-HTMainWindow
     foreach ($p in $HT_UI.Panels.Values) { [void]$HT_UI.Controls.targetHost.Children.Add($p.Root) }
     Initialize-HTNavigation
+    # Język interfejsu: teksty okna głównego i paneli list (moduły - przy zbudowaniu, okna - przy pokazaniu)
+    Convert-HTElementTexts $window
 
     # Wczytanie konfiguracji (przy pierwszym uruchomieniu pytanie o utworzenie pliku - okno już istnieje)
     $Global:HTConfig = Ensure-HTConfig -Path $Global:ConfigPath

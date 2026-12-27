@@ -1087,6 +1087,8 @@ function Invoke-HTDialog {
     # Program zamykany awaryjnie z ekranu blokady: kolejne okna już się nie pokazują
     if ($script:LockState.Emergency -and -not $Window.Tag['LockScreen']) { $Window.Tag['Result'] = $false; return $false }
     if (-not $Window.Tag['LockScreen']) { Register-HTIdleActivity -Window $Window }
+    # Język interfejsu: teksty okna (etykiety, przyciski, podpowiedzi) przed pokazaniem
+    Convert-HTElementTexts $Window
     $Window.Tag['Result'] = $false
     $Window.Tag['Modal'] = $true
     $main = $script:UI.Window
@@ -2028,6 +2030,7 @@ function Show-HTToast {
     # Krótkie powiadomienie w prawym dolnym rogu okna (znika samo)
     param([Parameter(Mandatory)][string]$Text, [ValidateSet('info', 'ok', 'warn', 'crit')][string]$Tone = 'info', [int]$Seconds = 5)
     if ($null -ne $script:UI.DialogCapture) { $script:UI.DialogCapture.Add([PSCustomObject]@{ Title = 'Powiadomienie'; Text = $Text; Tone = $(if ($Tone -eq 'crit') { 'crit' } else { "toast-$Tone" }) }); return }
+    $Text = ConvertTo-HTLocalText $Text
     $toastHost = $script:UI.Controls['toastHost']
     if (-not $toastHost) { return }
     try {
@@ -2223,7 +2226,7 @@ function Update-HTLogCount {
 function Set-HTStatus {
     param([AllowEmptyString()][string]$Text)
     $label = $script:UI.Controls['txtStatus']
-    if ($label) { $label.Text = $Text }
+    if ($label) { $label.Text = ConvertTo-HTLocalText $Text }
 }
 
 function Set-HTBusy {
@@ -2805,9 +2808,9 @@ function Initialize-HTNavigation {
         $tab = New-Object System.Windows.Controls.RadioButton
         $tab.Style = Get-HTThemeResource 'WorkspaceTab'
         $tab.GroupName = 'workspaces'
-        $tab.Content = New-HTIconContent -Text $ws.Title -Icon $ws.Icon
+        $tab.Content = New-HTIconContent -Text (ConvertTo-HTLocalText $ws.Title) -Icon $ws.Icon
         $tab.Tag = $ws.Key
-        $tab.ToolTip = "$($ws.Title): $($ws.Description) (Ctrl+$i)"
+        $tab.ToolTip = "$(ConvertTo-HTLocalText $ws.Title): $(ConvertTo-HTLocalText $ws.Description) (Ctrl+$i)"
         $tab.add_Click($script:NavEvents.WorkspaceClick)
         [void]$c.wsSwitcher.Children.Add($tab)
         $ws.Tab = $tab
@@ -2828,14 +2831,14 @@ function Initialize-HTNavigation {
             $header = New-Object System.Windows.Controls.Grid
             $header.Background = [System.Windows.Media.Brushes]::Transparent
             $header.Cursor = [System.Windows.Input.Cursors]::Hand
-            $header.ToolTip = 'Kliknij, aby zwinąć lub rozwinąć kategorię'
+            $header.ToolTip = ConvertTo-HTLocalText 'Kliknij, aby zwinąć lub rozwinąć kategorię'
             [void]$header.ColumnDefinitions.Add((New-Object System.Windows.Controls.ColumnDefinition))
             $chevronColumn = New-Object System.Windows.Controls.ColumnDefinition
             $chevronColumn.Width = [System.Windows.GridLength]::Auto
             [void]$header.ColumnDefinitions.Add($chevronColumn)
             $title = New-Object System.Windows.Controls.TextBlock
             $title.Style = Get-HTThemeResource 'NavHeader'
-            $title.Text = $cat.ToUpperInvariant()
+            $title.Text = (ConvertTo-HTLocalText $cat).ToUpperInvariant()
             [void]$header.Children.Add($title)
             $chevron = New-HTGlyphBlock -Code $(if ($collapsed) { 'E76C' } else { 'E70D' }) -Size 9 -Color '#5E6779'
             $chevron.Margin = '0,14,10,5'
@@ -2864,7 +2867,7 @@ function New-HTNavItem {
     $rb.Style = Get-HTThemeResource 'NavItem'
     $rb.GroupName = "nav_$Workspace"
     $rb.Tag = $Definition.Key
-    if ($Definition.Description) { $rb.ToolTip = $Definition.Description }
+    if ($Definition.Description) { $rb.ToolTip = ConvertTo-HTLocalText $Definition.Description }
     $grid = New-Object System.Windows.Controls.Grid
     foreach ($width in @('Auto', '*')) {
         $cd = New-Object System.Windows.Controls.ColumnDefinition
@@ -2876,7 +2879,7 @@ function New-HTNavItem {
     $icon.Width = 18
     [void]$grid.Children.Add($icon)
     $text = New-Object System.Windows.Controls.TextBlock
-    $text.Text = $Definition.Title
+    $text.Text = ConvertTo-HTLocalText $Definition.Title
     $text.TextTrimming = 'CharacterEllipsis'
     $text.VerticalAlignment = 'Center'
     [System.Windows.Controls.Grid]::SetColumn($text, 1)
@@ -3063,6 +3066,7 @@ function Initialize-HTModule {
         Add-HTLabel -Parent (Add-HTToolbarRow -Module $m) -Text "Błąd modułu: $($_.Exception.Message)" | Out-Null
     }
     Complete-HTModuleView -Module $m
+    Convert-HTElementTexts $m.Root
     $m.Root.Visibility = 'Collapsed'
     [void]$script:UI.Controls['contentHost'].Children.Add($m.Root)
     return $m
@@ -3777,7 +3781,7 @@ function New-HTModuleView {
 
     $root.FindName('hdrIcon').Text = Get-HTGlyph $Module.Icon
     $root.FindName('hdrTitle').Text = $Module.Title
-    $root.FindName('hdrCategory').Text = $(if ($Module.WorkspaceTitle) { $Module.WorkspaceTitle + '  •  ' + $Module.Category } else { $Module.Category })
+    $root.FindName('hdrCategory').Text = $(if ($Module.WorkspaceTitle) { (ConvertTo-HTLocalText $Module.WorkspaceTitle) + '  •  ' + (ConvertTo-HTLocalText $Module.Category) } else { ConvertTo-HTLocalText $Module.Category })
     $desc = $root.FindName('hdrDesc')
     if ($Module.Description) { $desc.Text = $Module.Description } else { $desc.Visibility = 'Collapsed' }
 
@@ -4905,7 +4909,7 @@ $script:MenuEvents = @{
 function New-HTMenuItem {
     param([string]$Text, [string]$Icon = '', [hashtable]$Module, [scriptblock]$Action, $Data = $null, [switch]$Danger, [switch]$Create, [bool]$Enabled = $true)
     $mi = New-Object System.Windows.Controls.MenuItem
-    $mi.Header = $Text
+    $mi.Header = ConvertTo-HTLocalText $Text
     if ($Icon) { $mi.Icon = New-HTGlyphBlock -Code $Icon -Size 13 -Color $(if ($Create) { '#5FD39A' } elseif ($Danger) { '#FF7A86' } else { '' }) }
     $mi.IsEnabled = $Enabled
     $mi.Tag = @{ Module = $Module; Action = $Action; Data = $Data }
@@ -4969,7 +4973,8 @@ function New-HTColumnHeader {
     [void]$g.ColumnDefinitions.Add($c1)
     [void]$g.ColumnDefinitions.Add($c2)
     $t = New-Object System.Windows.Controls.TextBlock
-    $t.Text = $Name
+    # Język interfejsu: tłumaczona tylko nazwa wyświetlana (kolumna, sortowanie i filtry - nazwa z danych)
+    $t.Text = ConvertTo-HTLocalText $Name
     $t.VerticalAlignment = 'Center'
     [void]$g.Children.Add($t)
     if (-not $NoFilter) {
@@ -7779,26 +7784,27 @@ function Get-HTPaletteItems {
     $newItem = {
         param($d, [string]$Prefix)
         $ws = $script:UI.Workspaces[$d.Workspace]
-        @{ Kind = 'Module'; Key = $d.Key; Icon = $d.Icon; Title = $d.Title; Sub = "$Prefix$($ws.Title) • $($d.Category)"; Star = (Test-HTFavoriteModule $d.Key) }
+        @{ Kind = 'Module'; Key = $d.Key; Icon = $d.Icon; Title = (ConvertTo-HTLocalText $d.Title); Sub = "$(if ($Prefix) { "$(ConvertTo-HTLocalText $Prefix) • " })$(ConvertTo-HTLocalText $ws.Title) • $(ConvertTo-HTLocalText $d.Category)"; Star = (Test-HTFavoriteModule $d.Key) }
     }
     if (-not $q) {
-        foreach ($key in @($state.Favorites)) { $d = @($defs | Where-Object { $_.Key -eq $key })[0]; if ($d) { $items.Add((& $newItem $d 'Ulubione • ')) } }
+        foreach ($key in @($state.Favorites)) { $d = @($defs | Where-Object { $_.Key -eq $key })[0]; if ($d) { $items.Add((& $newItem $d 'Ulubione')) } }
         foreach ($key in @($state.Recent | Select-Object -First 8)) {
             if (@($state.Favorites) -contains $key) { continue }
             $d = @($defs | Where-Object { $_.Key -eq $key })[0]
-            if ($d) { $items.Add((& $newItem $d 'Ostatnio • ')) }
+            if ($d) { $items.Add((& $newItem $d 'Ostatnio')) }
         }
-        foreach ($a in $script:PaletteActions) { if (-not $a.NeedsQuery) { $items.Add(@{ Kind = 'Action'; Action = $a; Icon = $a.Icon; Title = $a.Text; Sub = $a.Description; Star = $false }) } }
+        foreach ($a in $script:PaletteActions) { if (-not $a.NeedsQuery) { $items.Add(@{ Kind = 'Action'; Action = $a; Icon = $a.Icon; Title = (ConvertTo-HTLocalText $a.Text); Sub = (ConvertTo-HTLocalText $a.Description); Star = $false }) } }
         return $items.ToArray()
     }
     $words = @($q.ToLowerInvariant() -split '\s+' | Where-Object { $_ })
     $scored = foreach ($d in $defs) {
         $ws = $script:UI.Workspaces[$d.Workspace]
-        $hay = "$($d.Title) $($ws.Title) $($d.Category) $($d.Description) $($d.Key)".ToLowerInvariant()
+        # Wyszukiwanie po polsku i w języku interfejsu
+        $hay = "$($d.Title) $($ws.Title) $($d.Category) $($d.Description) $($d.Key) $(if ((Get-HTLanguage) -ne 'pl') { "$(ConvertTo-HTLocalText $d.Title) $(ConvertTo-HTLocalText $d.Category) $(ConvertTo-HTLocalText $d.Description)" })".ToLowerInvariant()
         $all = $true
         foreach ($w in $words) { if (-not $hay.Contains($w)) { $all = $false; break } }
         if (-not $all) { continue }
-        $title = "$($d.Title)".ToLowerInvariant()
+        $title = "$(ConvertTo-HTLocalText $d.Title)".ToLowerInvariant()
         $score = if ($title.StartsWith($q.ToLowerInvariant())) { 0 } elseif ($title.Contains($words[0])) { 1 } else { 2 }
         if (Test-HTFavoriteModule $d.Key) { $score -= 0.5 }
         [PSCustomObject]@{ Score = $score; Def = $d }
@@ -7806,13 +7812,13 @@ function Get-HTPaletteItems {
     foreach ($s in @($scored | Sort-Object Score, @{ Expression = { $_.Def.Title } } | Select-Object -First 25)) { $items.Add((& $newItem $s.Def '')) }
     foreach ($a in $script:PaletteActions) {
         if ($a.NeedsQuery) {
-            if ($q.Length -ge 2) { $items.Add(@{ Kind = 'Action'; Action = $a; Query = $q; Icon = $a.Icon; Title = "$($a.Text): «$q»"; Sub = $a.Description; Star = $false }) }
+            if ($q.Length -ge 2) { $items.Add(@{ Kind = 'Action'; Action = $a; Query = $q; Icon = $a.Icon; Title = "$(ConvertTo-HTLocalText $a.Text): «$q»"; Sub = (ConvertTo-HTLocalText $a.Description); Star = $false }) }
             continue
         }
-        $hay = "$($a.Text) $($a.Keywords) $($a.Description)".ToLowerInvariant()
+        $hay = "$($a.Text) $($a.Keywords) $($a.Description) $(if ((Get-HTLanguage) -ne 'pl') { "$(ConvertTo-HTLocalText $a.Text) $(ConvertTo-HTLocalText $a.Description)" })".ToLowerInvariant()
         $all = $true
         foreach ($w in $words) { if (-not $hay.Contains($w)) { $all = $false; break } }
-        if ($all) { $items.Add(@{ Kind = 'Action'; Action = $a; Icon = $a.Icon; Title = $a.Text; Sub = $a.Description; Star = $false }) }
+        if ($all) { $items.Add(@{ Kind = 'Action'; Action = $a; Icon = $a.Icon; Title = (ConvertTo-HTLocalText $a.Text); Sub = (ConvertTo-HTLocalText $a.Description); Star = $false }) }
     }
     return $items.ToArray()
 }

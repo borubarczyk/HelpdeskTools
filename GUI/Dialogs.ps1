@@ -179,8 +179,10 @@ function Show-HTSettingsDialog {
     $notify = @($cfg.TeamsNotify)
     $webhookSet = [bool]$cfg.TeamsWebhookProtected
     $tokenSet = [bool]$cfg.UpdateTokenProtected
+    $languages = @(Get-HTLanguages)
     $fields = @(
         @{ Type = 'Header'; Label = 'Aplikacja'; Icon = 'E713'; Hint = "Działanie okna, powiadomienia, eksport i dziennik. Plik konfiguracji: $Global:ConfigPath" }
+        @{ Name = 'Language'; Label = 'Język interfejsu'; Type = 'Combo'; Options = @($languages | ForEach-Object { $_.Name }); Default = [string](@($languages | Where-Object { $_.Code -eq $(if ($cfg.Language) { [string]$cfg.Language } else { 'pl' }) })[0].Name); Hint = 'Language of the interface - after the change the program restarts. Słownik: folder Lang (np. en.json); teksty bez tłumaczenia zostają po polsku.' }
         @{ Name = 'ShowNotifications'; Label = 'Pokazuj powiadomienia w oknie'; Type = 'Check'; Default = [bool]$cfg.ShowNotifications }
         @{ Name = 'ConfirmBeforeClose'; Label = 'Pytaj przed zamknięciem, gdy są aktywne połączenia'; Type = 'Check'; Default = [bool]$cfg.ConfirmBeforeClose }
         @{ Name = 'BackgroundQueries'; Label = 'Zapytania Microsoft 365 w tle (okno reaguje, przycisk «Przerwij»)'; Type = 'Check'; Default = [bool]$cfg.BackgroundQueries }
@@ -261,6 +263,9 @@ function Show-HTSettingsDialog {
     $result = Show-HTFormDialog -Title 'Ustawienia' -Fields $fields -Icon 'E713' -Width 900 -MaxHeight 520 -Sections
     if (-not $result) { return $false }
     $onPremBefore = [bool]$cfg.ShowOnPremises
+    $languageBefore = $(if ($cfg.Language) { [string]$cfg.Language } else { 'pl' })
+    $chosenLanguage = @($languages | Where-Object { $_.Name -eq [string]$result['Language'] })[0]
+    $cfg.Language = $(if ($chosenLanguage) { [string]$chosenLanguage.Code } else { $languageBefore })
     # PIN mógł zostać zmieniony w trakcie (przycisk «Zmień PIN») - zachowaj aktualny zapis
     foreach ($key in 'PinHash', 'PinSalt', 'PinLength') { $cfg.$key = $Global:HTConfig.$key }
     # Profile tenantów mogły zostać zmienione w trakcie (przycisk «Profile tenantów…» w sekcji Microsoft 365 i Exchange)
@@ -275,7 +280,7 @@ function Show-HTSettingsDialog {
     if ($result['UpdateToken']) { $cfg.UpdateTokenProtected = Protect-HTSecretText $result.UpdateToken }
     $cfg.TeamsNotify = @(foreach ($n in 'Offboarding', 'Jobs', 'Checklists') { if ($result["TeamsNotify$n"]) { $n } })
     foreach ($key in $result.Keys) {
-        if ($key -match '^(TeamsWebhook|TeamsWebhookClear|UpdateToken|UpdateTokenClear|TeamsNotify(Offboarding|Jobs|Checklists))$') { continue }
+        if ($key -match '^(TeamsWebhook|TeamsWebhookClear|UpdateToken|UpdateTokenClear|TeamsNotify(Offboarding|Jobs|Checklists)|Language)$') { continue }
         $value = $result[$key]
         if ($key -eq 'GraphScopes') { $value = @(Split-HTInputList -Text $value) }
         if ($key -eq 'LastUsedClientID' -and -not $value) { $value = $null }
@@ -286,6 +291,9 @@ function Show-HTSettingsDialog {
     Apply-HTConfig -Config $cfg
     Write-Log -Message 'Zapisano ustawienia aplikacji.' -Type 'Info'
     if ($Global:ConnectedToGraphAPI) { Write-Log -Message 'Zmiana uprawnień Graph zacznie obowiązywać po ponownym połączeniu.' -Type 'Info' }
+    if ([string]$cfg.Language -ne $languageBefore) {
+        if (Show-HTConfirm -Title 'Język interfejsu' -ConfirmText 'Uruchom ponownie' -Message 'Zmiana języka interfejsu wymaga ponownego uruchomienia programu. Uruchomić ponownie teraz? / Changing the interface language requires restarting the program. Restart now?') { Restart-HTApplication; return $true }
+    }
     if ([bool]$cfg.ShowOnPremises -ne $onPremBefore) {
         if (Show-HTConfirm -Title 'Funkcje lokalne' -ConfirmText 'Uruchom ponownie' -Message 'Zmiana widoczności funkcji lokalnych (Active Directory) wymaga ponownego uruchomienia programu. Uruchomić ponownie teraz?') { Restart-HTApplication }
     }

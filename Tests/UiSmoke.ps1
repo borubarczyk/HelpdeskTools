@@ -273,6 +273,29 @@ $palette = @(Get-HTPaletteItems -Query 'licencje')
 if ($palette.Count -eq 0) { $failures.Add('Paleta poleceń: brak wyników dla «licencje».') }
 if (@(Get-HTPaletteItems -Query '').Count -eq 0) { $failures.Add('Paleta poleceń: brak poleceń bez zapytania.') }
 
+# Interfejs po angielsku: wszystkie moduły, nawigacja i okno główne z tłumaczeniem (Lang/en.json), bez błędów
+try {
+    if ((Initialize-HTLocalization -Language 'en') -ne 'en') { $failures.Add('Język angielski: nie wczytano słownika Lang/en.json.') }
+    $enBuilt = 0
+    foreach ($d in @(Get-HTModuleDefinitions)) {
+        try { [void](Initialize-HTModule -Definition $d); $enBuilt++ }
+        catch { $failures.Add("Język angielski - moduł $($d.Key): $($_.Exception.Message)") }
+    }
+    Initialize-HTNavigation
+    Convert-HTElementTexts $window
+    $supportText = @($HT_UI.Controls['btnLogSupport'].Content.Children | Where-Object { $_ -is [System.Windows.Controls.TextBlock] -and $_.Text -notmatch '^[\uE000-\uF8FF]$' } | ForEach-Object { $_.Text })
+    if ($supportText -notcontains 'Report a problem') { $failures.Add("Język angielski: przycisk «Zgłoś problem» - «$($supportText -join ' ')».") }
+    $odTree = Get-HTModuleInstance -Key 'm365.odtree'
+    if ([string]$odTree.Root.FindName('hdrTitle').Text -ne 'OneDrive structure') { $failures.Add("Język angielski: nagłówek modułu «$($odTree.Root.FindName('hdrTitle').Text)».") }
+    if ((ConvertTo-HTLocalText 'Struktura OneDrive - wyników: 7') -ne 'OneDrive structure - results: 7') { $failures.Add('Język angielski: wzorzec «{0} - wyników: {1}».') }
+    if (-not @(Get-HTPaletteItems -Query 'licenses').Count) { $failures.Add('Język angielski: paleta nie znajduje modułów po angielsku («licenses»).') }
+    $enMissing = @(Get-HTMissingTranslations)
+    Write-Host "Język angielski: zbudowano modułów: $enBuilt; wyświetlonych tekstów bez tłumaczenia: $($enMissing.Count)"
+    foreach ($t in @($enMissing | Select-Object -First 40)) { Write-Host "  bez tłumaczenia: $t" }
+}
+catch { $failures.Add("Język angielski: $($_.Exception.Message)") }
+finally { Initialize-HTLocalization -Language 'pl' | Out-Null }
+
 try { $window.Close() } catch { Write-Verbose $_ }
 Close-HTBackground
 Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
