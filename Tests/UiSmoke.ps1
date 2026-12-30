@@ -294,9 +294,12 @@ try {
         [void](Show-HTLoginWebView -State $wvState)
         $wvState.WebView.Source = [uri]'about:blank'
         $limit = [datetime]::Now.AddSeconds(30)
-        while ($null -eq $wvState.WebView.CoreWebView2 -and [datetime]::Now -lt $limit) { Update-HTUi; Start-Sleep -Milliseconds 100 }
-        if ($null -eq $wvState.WebView.CoreWebView2) { $failures.Add('Okno logowania: WebView2 nie uruchomił się w 30 s.') }
-        else { Write-Host "Okno logowania: WebView2 $($wvState.WebView.CoreWebView2.Environment.BrowserVersionString) z pustym profilem - OK" }
+        while ($null -eq $wvState.WebView.CoreWebView2 -and -not $wvState['WebViewError'] -and [datetime]::Now -lt $limit) { Update-HTUi; Start-Sleep -Milliseconds 100 }
+        # Uruchomienie silnika zależy od sesji Windows (maszyna CI bez pulpitu użytkownika) - informacja, nie błąd;
+        # błędem jest wyjątek w kodzie programu (wczytanie bibliotek, okno, kontrolka, zamknięcie)
+        if ($wvState.WebView.CoreWebView2) { Write-Host "Okno logowania: WebView2 $($wvState.WebView.CoreWebView2.Environment.BrowserVersionString) z pustym profilem - OK" }
+        elseif ($wvState['WebViewError']) { Write-Host "Okno logowania: WebView2 nie uruchomił się na maszynie testowej: $($wvState.WebViewError)" }
+        else { Write-Host 'Okno logowania: WebView2 nie uruchomił się w 30 s na maszynie testowej (bez zdarzenia inicjalizacji)' }
         Close-HTLoginWebView -State $wvState
         if ($wvState.Window) { $failures.Add('Okno logowania: nie zamknięto okna.') }
     }

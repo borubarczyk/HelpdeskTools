@@ -2894,6 +2894,20 @@ function Show-HTLoginWebView {
     if ($props.PSObject.Properties['IsInPrivateModeEnabled']) { $props.IsInPrivateModeEnabled = $true }
     $wv.CreationProperties = $props
     $wv.Tag = $State
+    # Silnik się nie uruchomił (np. zasady firmy, brak dostępu do folderu) - strona logowania w oknie prywatnym przeglądarki
+    $wv.add_CoreWebView2InitializationCompleted({
+            param($s, $e)
+            $st = $s.Tag
+            if ($e.IsSuccess) { $st.WebViewReady = $true; return }
+            $st.WebViewError = [string]$e.InitializationException.Message
+            Write-Log -Message "Okno logowania w programie: WebView2 nie uruchomił się ($($st.WebViewError)) - strona logowania w oknie prywatnym przeglądarki." -Type 'Warn'
+            $script:WebView2Ready = $false
+            try {
+                if ($st.DeviceUrl) { $st.OpenCommand = Open-HTBrowserPage -Url $st.DeviceUrl -Private }
+                if ($st.Window) { $st.Window.FindName('info').Text = "Okno programu nie uruchomiło strony logowania - otworzyła się przeglądarka (okno prywatne). Wklej kod (Ctrl+V) i zaloguj się." }
+            }
+            catch { Write-Verbose "Okno logowania: $_" }
+        })
     # Po wczytaniu strony z polem kodu - kod wpisany (wystarczy «Dalej»); gdy się nie uda, kod jest w schowku
     $wv.add_NavigationCompleted({
             param($s, $e)
