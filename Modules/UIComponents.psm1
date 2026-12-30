@@ -2464,12 +2464,20 @@ $script:LoginWatchdogScript = {
             $info.Text = "Okno logowania Windows może otworzyć się pod oknem programu - sprawdź pasek zadań. W pytaniu «Zalogować do wszystkich aplikacji…?» wybierz «Nie, tylko w tej aplikacji» - konto nie zostanie dodane do Windows, a komputer nie zostanie zarejestrowany w organizacji.`n`nAnulowanie: zamknij okno «Zaloguj się». Logowanie w przeglądarce: Ustawienia > Microsoft 365 i Exchange > «Logowanie»."
         }
         'DeviceCode' {
-            $w.FindName('sub').Text = 'Wpisz kod na stronie logowania Microsoft w przeglądarce.'
+            $w.FindName('sub').Text = if ($State.AccountHint) { "Wpisz kod na stronie logowania Microsoft i zaloguj się kontem $($State.AccountHint)." } else { 'Wpisz kod na stronie logowania Microsoft w przeglądarce.' }
             $w.FindName('codeBox').Visibility = 'Visible'
             $info.Text = 'Czekam na kod logowania…'
             $openButton.Visibility = 'Visible'
             $copyButton.Visibility = 'Visible'
-            $openButton.add_Click({ if ($State.DeviceUrl) { try { Start-Process $State.DeviceUrl } catch { $info.Text = "Nie otwarto przeglądarki: $($_.Exception.Message)" } } })
+            $openButton.Content = 'Otwórz stronę ponownie'
+            $openButton.add_Click({
+                    if (-not $State.DeviceUrl) { return }
+                    try {
+                        $open = $State.OpenCommand
+                        if ($open -and $open.Private) { Start-Process -FilePath $open.FilePath -ArgumentList $open.Arguments } else { Start-Process $State.DeviceUrl }
+                    }
+                    catch { $info.Text = "Nie otwarto przeglądarki: $($_.Exception.Message)" }
+                })
             $copyButton.add_Click({ if ($State.DeviceCode) { try { [System.Windows.Clipboard]::SetText([string]$State.DeviceCode); $info.Text = "Skopiowano kod $($State.DeviceCode) - wklej go (Ctrl+V) na stronie logowania." } catch { Write-Verbose $_ } } })
         }
     }
@@ -2548,7 +2556,12 @@ $script:LoginWatchdogScript = {
             if ($State.Mode -eq 'DeviceCode' -and $State.DeviceCode -and $State.ShownCode -ne $State.DeviceCode) {
                 $State.ShownCode = [string]$State.DeviceCode
                 $codeText.Text = $State.ShownCode
-                $info.Text = "Strona $($State.DeviceUrl) jest otwarta w przeglądarce, a kod - w schowku: wklej go (Ctrl+V), wybierz konto i zaloguj się. Kod jest ważny kilkanaście minut."
+                $info.Text = if ($State.OpenCommand -and $State.OpenCommand.Private) {
+                    "Strona $($State.DeviceUrl) jest otwarta w oknie prywatnym - $($State.OpenCommand.Browser), więc przeglądarka nie zaloguje automatycznie innym kontem; kod jest w schowku: wklej go (Ctrl+V), podaj konto i zaloguj się. Kod jest ważny kilkanaście minut. Po zalogowaniu okno prywatne możesz zamknąć."
+                }
+                else {
+                    "Strona $($State.DeviceUrl) jest otwarta w przeglądarce, a kod - w schowku: wklej go (Ctrl+V) i zaloguj się. Jeśli strona sama wybiera konto, którego nie chcesz (przeglądarka loguje kontem Windows) - włącz w Ustawieniach «Logowanie kodem w oknie prywatnym przeglądarki». Kod jest ważny kilkanaście minut."
+                }
             }
             $left = [int]($State.TimeoutSeconds - ((Get-Date) - $started).TotalSeconds)
             if ($left -le 0 -and -not $State.Cancelled) { & $sendCancel 'timeout' }
@@ -2576,13 +2589,13 @@ $script:LoginWatchdogScript = {
 
 function Start-HTLoginWatchdog {
     # -Mode: Browser (karta przeglądarki), Wam (okno logowania Windows) albo DeviceCode (kod w przeglądarce)
-    param([string]$Title, [int]$TimeoutSeconds = 300, [ValidateSet('Browser', 'Wam', 'DeviceCode')][string]$Mode = 'Browser')
+    param([string]$Title, [int]$TimeoutSeconds = 300, [ValidateSet('Browser', 'Wam', 'DeviceCode')][string]$Mode = 'Browser', [string]$AccountHint = '')
     # Porty nasłuchu programu i http.sys (PID 4) sprzed logowania - nowy port po starcie logowania to nasłuch MSAL
     $base = @()
     try { $base = @(Get-NetTCPConnection -OwningProcess @($PID, 4) -State Listen -ErrorAction Stop | ForEach-Object { [int]$_.LocalPort } | Select-Object -Unique) } catch { $base = @() }
     $state = [hashtable]::Synchronized(@{
             Title = $Title; TimeoutSeconds = [Math]::Max(30, $TimeoutSeconds); ProcessId = $PID; BasePorts = $base; Mode = $Mode
-            DeviceCode = ''; DeviceUrl = ''; ShownCode = ''
+            DeviceCode = ''; DeviceUrl = ''; ShownCode = ''; OpenCommand = $null; AccountHint = [string]$AccountHint
             Done = $false; Closing = $false; Cancelled = $false; Reason = ''; CancelSent = 0; CancelAt = $null; Sending = $false
             EscapeShown = $false; Killed = $false; Window = $null; Dispatcher = $null
         })
@@ -2681,10 +2694,13 @@ function Set-HTLoginDeviceCode {
     $url = [regex]::Match($Message, 'https://[^\s"]+').Value.TrimEnd('.', ',')
     if (-not $url) { $url = 'https://microsoft.com/devicelogin' }
     try { [System.Windows.Clipboard]::SetText($code) } catch { Write-Verbose "Schowek: $_" }
-    try { Start-Process $url } catch { Write-Log -Message "Nie otwarto strony logowania ($url): $($_.Exception.Message)" -Type 'Warn' }
-    if ($State) { $State.DeviceUrl = $url; $State.DeviceCode = $code }
+    # Okno prywatne (domyślnie): bez automatycznego logowania kontem Windows / przeglądarki - zawsze wybór konta
+    $open = $null
+    try { $open = Open-HTBrowserPage -Url $url -Private:($Global:LoginPrivateWindow -ne $false) }
+    catch { Write-Log -Message "Nie otwarto strony logowania ($url): $($_.Exception.Message)" -Type 'Warn' }
+    if ($State) { $State.OpenCommand = $open; $State.DeviceUrl = $url; $State.DeviceCode = $code }
     Set-HTStatus -Text "Logowanie kodem: wpisz $code na stronie $url"
-    Write-Log -Message "Logowanie kodem w przeglądarce: strona $url (kod skopiowany do schowka)." -Type 'Info'
+    Write-Log -Message "Logowanie kodem w przeglądarce: strona $url$(if ($open -and $open.Private) { " w oknie prywatnym ($($open.Browser))" }) - kod skopiowany do schowka." -Type 'Info'
     return $true
 }
 
@@ -2695,9 +2711,9 @@ function Invoke-HTDeviceCodeLogin {
         komunikaty logowania (tekst) oraz wynik; zwraca obiekty inne niż komunikaty z kodem. Bez wątków w tle - $null
         (wywołujący loguje się w wątku okna).
     #>
-    param([Parameter(Mandatory)][scriptblock]$ScriptBlock, [hashtable]$Parameters = @{}, [string]$Title = 'Microsoft 365', [int]$TimeoutSeconds = 900)
+    param([Parameter(Mandatory)][scriptblock]$ScriptBlock, [hashtable]$Parameters = @{}, [string]$Title = 'Microsoft 365', [int]$TimeoutSeconds = 900, [string]$AccountHint = '')
     if (-not (Test-HTBackgroundAvailable)) { return $null }
-    $watch = Start-HTLoginWatchdog -Title $Title -TimeoutSeconds $TimeoutSeconds -Mode 'DeviceCode'
+    $watch = Start-HTLoginWatchdog -Title $Title -TimeoutSeconds $TimeoutSeconds -Mode 'DeviceCode' -AccountHint $AccountHint
     $results = New-Object System.Collections.Generic.List[object]
     Set-HTStatus -Text "Logowanie: $Title - kod logowania w przeglądarce…"
     try {

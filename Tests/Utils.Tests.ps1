@@ -460,3 +460,28 @@ Describe "Ostrzeżenia poleceń w dzienniku" {
         Should -Invoke -ModuleName Utils Write-Log -Times 1 -ParameterFilter { $Type -eq 'Warn' -and $Message -eq 'Ostrzeżenie (Test): Coś poważnego' }
     }
 }
+
+Describe "Logowanie kodem: okno prywatne przeglądarki" {
+    It "przełącznik okna prywatnego z polecenia przeglądarki (Edge, Chrome, Firefox, Brave), nieznana - brak" {
+        $url = 'https://microsoft.com/devicelogin'
+        $edge = ConvertTo-HTPrivateBrowserCommand -OpenCommand '"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --single-argument %1' -Url $url
+        $edge.FilePath | Should -Be 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+        $edge.Arguments | Should -Be @('--inprivate', $url)
+        (ConvertTo-HTPrivateBrowserCommand -OpenCommand '"C:\Program Files\Google\Chrome\Application\chrome.exe" --single-argument %1' -Url $url).Arguments[0] | Should -Be '--incognito'
+        (ConvertTo-HTPrivateBrowserCommand -OpenCommand '"C:\Program Files\Mozilla Firefox\firefox.exe" -osint -url "%1"' -Url $url).Arguments[0] | Should -Be '-private-window'
+        (ConvertTo-HTPrivateBrowserCommand -OpenCommand 'C:\Brave\brave.exe --single-argument %1' -Url $url).Arguments[0] | Should -Be '--incognito'
+        ConvertTo-HTPrivateBrowserCommand -OpenCommand '"C:\Inna\przegladarka.exe" %1' -Url $url | Should -BeNullOrEmpty
+        ConvertTo-HTPrivateBrowserCommand -OpenCommand '' -Url $url | Should -BeNullOrEmpty
+    }
+    It "okno prywatne, gdy znana przeglądarka; inaczej zwykła karta" {
+        Mock -ModuleName Utils Start-Process { }
+        Mock -ModuleName Utils Get-HTPrivateBrowserCommand { @{ FilePath = 'C:\Edge\msedge.exe'; Arguments = @('--inprivate', 'https://microsoft.com/devicelogin'); Browser = 'Microsoft Edge (InPrivate)' } }
+        $r = Open-HTBrowserPage -Url 'https://microsoft.com/devicelogin' -Private
+        $r.Private | Should -BeTrue
+        Should -Invoke -ModuleName Utils Start-Process -Times 1 -Exactly -ParameterFilter { $FilePath -eq 'C:\Edge\msedge.exe' -and $ArgumentList[0] -eq '--inprivate' }
+        Mock -ModuleName Utils Get-HTPrivateBrowserCommand { $null }
+        (Open-HTBrowserPage -Url 'https://microsoft.com/devicelogin' -Private).Private | Should -BeFalse
+        (Open-HTBrowserPage -Url 'https://microsoft.com/devicelogin').Private | Should -BeFalse
+        Should -Invoke -ModuleName Utils Get-HTPrivateBrowserCommand -Times 2 -Exactly
+    }
+}
