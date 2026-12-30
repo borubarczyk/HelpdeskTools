@@ -1,6 +1,6 @@
 ﻿BeforeAll {
     . (Join-Path $PSScriptRoot "TestHelpers.ps1")
-    Import-HTTestModule -Name "Utils", "TenantProfiles"
+    Import-HTTestModule -Name "Utils", "Excel", "TenantProfiles"
     Initialize-HTTestEnvironment -Root $TestDrive
 }
 
@@ -84,6 +84,18 @@ Describe "Profile tenantów - wyszukiwanie, scalanie i CSV" {
         $first.Services | Should -Be @('Graph', 'Exchange', 'SharePoint')
         $first.Gdap | Should -BeTrue
         $result.Profiles[1].Gdap | Should -BeFalse
+    }
+    It "eksportuje i importuje profile przez plik Excel (.xlsx)" {
+        $path = Join-Path $TestDrive 'profile.xlsx'
+        $profiles = @(@{ Name = 'Łódź Sp. z o.o.'; TenantId = 'lodz.onmicrosoft.com'; PartnerAccount = 'admin@partner.pl'; Gdap = $true; Services = 'Graph,Exchange'; Notes = 'umowa; kontakt: Jan' })
+        Export-HTTenantProfilesCsv -Profiles $profiles -Path $path
+        [System.IO.File]::ReadAllBytes($path)[0..1] | Should -Be @(0x50, 0x4B)
+        $result = Import-HTTenantProfilesCsv -Path $path
+        $result.Errors.Count | Should -Be 0
+        $result.Profiles[0].Name | Should -Be 'Łódź Sp. z o.o.'
+        $result.Profiles[0].Notes | Should -Be 'umowa; kontakt: Jan'
+        $result.Profiles[0].Gdap | Should -BeTrue
+        $result.Profiles[0].Services | Should -Be @('Graph', 'Exchange')
     }
     It "importuje plik z angielskimi nagłówkami i przecinkiem, pomijając wiersze z błędami" {
         $path = Join-Path $TestDrive 'en.csv'

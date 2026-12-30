@@ -215,19 +215,19 @@ Register-HTModule -Workspace 'Dashboard' -Category 'Program' -Key 'dash.tenants'
         $edited = Edit-HTTenantProfile -New
         if ($edited) { Save-HTTenantProfile -TenantProfile $edited; Show-HTToast "Zapisano profil «$($edited.Name)»." 'ok'; Invoke-HTModulePrimary $m }
     } | Out-Null
-    $row2 = Add-HTToolbarRow -Module $m -Title 'Plik CSV'
-    Add-HTButton -Parent $row2 -Module $m -Text 'Import z CSV…' -Create -NoRowMenu -Icon 'E8B5' -OnClick { param($m) if (Import-HTTenantProfilesInteractive) { Invoke-HTModulePrimary $m } } | Out-Null
-    Add-HTButton -Parent $row2 -Module $m -Text 'Eksport do CSV…' -Icon 'EDE1' -OnClick { param($m) Export-HTTenantProfilesInteractive } | Out-Null
-    Add-HTButton -Parent $row2 -Module $m -Text 'Zapisz szablon CSV' -Icon 'E74E' -OnClick {
+    $row2 = Add-HTToolbarRow -Module $m -Title 'Plik Excel / CSV'
+    Add-HTButton -Parent $row2 -Module $m -Text 'Import z pliku…' -Create -NoRowMenu -Icon 'E8B5' -ToolTip 'Excel (.xlsx) albo CSV' -OnClick { param($m) if (Import-HTTenantProfilesInteractive) { Invoke-HTModulePrimary $m } } | Out-Null
+    Add-HTButton -Parent $row2 -Module $m -Text 'Eksport…' -Icon 'EDE1' -ToolTip 'Excel (.xlsx) albo CSV' -OnClick { param($m) Export-HTTenantProfilesInteractive } | Out-Null
+    Add-HTButton -Parent $row2 -Module $m -Text 'Zapisz szablon…' -Icon 'E74E' -ToolTip 'Excel (.xlsx) albo CSV' -OnClick {
         param($m)
-        $path = Select-HTSaveFile -Title 'Szablon CSV profili tenantów' -Filter 'CSV (*.csv)|*.csv' -FileName 'Profile_tenantow_szablon.csv' -DefaultExt '.csv'
+        $path = Select-HTSaveFile -Title 'Szablon profili tenantów' -Filter 'Excel (*.xlsx)|*.xlsx|CSV - Excel (*.csv)|*.csv' -FileName 'Profile_tenantow_szablon.xlsx' -DefaultExt '.xlsx'
         if (-not $path) { return }
-        [System.IO.File]::WriteAllText($path, (Get-HTTenantProfilesCsvTemplate) + "`r`n", [System.Text.UTF8Encoding]::new($true))
+        Save-HTTableFile -Path $path -CsvText (Get-HTTenantProfilesCsvTemplate) -SheetName 'Profile tenantów'
         Show-HTToast 'Zapisano szablon: kolumny Nazwa i Tenant (albo Organizacja Exchange) są wymagane, pozostałe - opcjonalne.' 'ok' 8
     } | Out-Null
-    Add-HTLabel -Parent $row2 -Hint -Text 'Separator ; albo ,. Usługi: Microsoft 365, Exchange, SharePoint. GDAP: Tak/Nie. Client ID PnP - aplikacja w tenancie klienta.' | Out-Null
+    Add-HTLabel -Parent $row2 -Hint -Text 'Excel (pierwszy arkusz) albo CSV (separator ; albo ,). Usługi: Microsoft 365, Exchange, SharePoint. GDAP: Tak/Nie. Client ID PnP - aplikacja w tenancie klienta.' | Out-Null
     $m.ResultHint = 'Dwuklik - połącz; prawy przycisk - edycja, duplikat, usunięcie'
-    $m.EmptyText = 'Brak profili - «Dodaj profil…» albo «Import z CSV…»'
+    $m.EmptyText = 'Brak profili - «Dodaj profil…» albo «Import z pliku…»'
     $m.RowDoubleClick = {
         param($m, $row)
         $item = Get-HTObjectValue $row '__obj'

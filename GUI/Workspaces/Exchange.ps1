@@ -198,9 +198,9 @@ Register-HTModule -Workspace 'Exchange' -Category 'Uprawnienia' -Key 'exo.perms'
                         @{ Text = 'Wybierz osoby…'; Icon = 'E716'; OnClick = { param($w) $picked = @(Select-HTRecipientAddress -Multiple -Title 'Osoby z dostępem do skrzynki' | Where-Object { $_ }); if ($picked.Count) { & $addLines $w $picked } }.GetNewClosure() }
                         @{ Text = 'Wczytaj z CSV…'; Icon = 'E8E5'; OnClick = {
                                 param($w)
-                                $path = Select-HTOpenFile -Title 'Plik CSV: Uzytkownik; Uprawnienia; Automapowanie' -Filter 'CSV (*.csv)|*.csv'
+                                $path = Select-HTOpenFile -Title 'Plik Excel albo CSV: Uzytkownik; Uprawnienia; Automapowanie' -Filter 'Excel lub CSV (*.xlsx;*.csv)|*.xlsx;*.csv|Excel (*.xlsx)|*.xlsx|CSV (*.csv)|*.csv'
                                 if (-not $path) { return }
-                                try { & $addLines $w @(ConvertFrom-HTMailboxPermissionCsv -Path $path) } catch { Show-HTError -Text 'Nie wczytano pliku CSV.' -ErrorObject $_ }
+                                try { & $addLines $w @(ConvertFrom-HTMailboxPermissionCsv -Path $path) } catch { Show-HTError -Text 'Nie wczytano pliku.' -ErrorObject $_ }
                             }.GetNewClosure() }
                     ) }
                 @{ Type = 'Header'; Label = 'Domyślnie (linie bez uprawnień)' }
@@ -1029,25 +1029,25 @@ Register-HTModule -Workspace 'Exchange' -Category 'Skrzynka' -Key 'exo.settings'
     Add-HTLabel -Parent $row2 -Hint -Text 'Np. nowa skrzynka działu jak istniejąca: język, strefa, limity, protokoły, kopie wysłanych, godziny pracy.' | Out-Null
 }
 
-Register-HTModule -Workspace 'Exchange' -Category 'Skrzynka' -Key 'exo.settings.csv' -Title 'Masowa zmiana ustawień (CSV)' -Icon 'E8F4' `
-    -Description 'Ustawienia wielu skrzynek z pliku CSV: kolumna «Skrzynka» i kolumny ustawień (np. Office, CustomAttribute1, ProhibitSendQuota, Language, ImapEnabled). Puste pole - bez zmian. Najpierw sprawdzenie pliku (podgląd zmian i błędów), potem zapis poprawnych wierszy.' -Build {
+Register-HTModule -Workspace 'Exchange' -Category 'Skrzynka' -Key 'exo.settings.csv' -Title 'Masowa zmiana ustawień (Excel / CSV)' -Icon 'E8F4' `
+    -Description 'Ustawienia wielu skrzynek z pliku Excel albo CSV: kolumna «Skrzynka» i kolumny ustawień (np. Office, CustomAttribute1, ProhibitSendQuota, Language, ImapEnabled). Puste pole - bez zmian. Najpierw sprawdzenie pliku (podgląd zmian i błędów), potem zapis poprawnych wierszy.' -Build {
     param($m)
     $row = Add-HTToolbarRow -Module $m
-    Add-HTButton -Parent $row -Module $m -Text 'Zapisz szablon CSV' -Icon 'E74E' -OnClick {
+    Add-HTButton -Parent $row -Module $m -Text 'Zapisz szablon…' -Icon 'E74E' -ToolTip 'Excel (.xlsx) albo CSV' -OnClick {
         param($m)
-        $path = Select-HTSaveFile -Title 'Szablon CSV ustawień skrzynek' -Filter 'CSV (*.csv)|*.csv' -FileName 'Ustawienia_skrzynek.csv' -DefaultExt '.csv'
+        $path = Select-HTSaveFile -Title 'Szablon ustawień skrzynek' -Filter 'Excel (*.xlsx)|*.xlsx|CSV - Excel (*.csv)|*.csv' -FileName 'Ustawienia_skrzynek.xlsx' -DefaultExt '.xlsx'
         if (-not $path) { return }
-        [System.IO.File]::WriteAllText($path, (Get-HTMailboxSettingsCsvTemplate), (New-Object System.Text.UTF8Encoding($true)))
+        Save-HTTableFile -Path $path -CsvText (Get-HTMailboxSettingsCsvTemplate) -SheetName 'Ustawienia skrzynek'
         Show-HTToast 'Zapisano szablon - usuń niepotrzebne kolumny; opis wartości: «Opis kolumn».' 'ok' 8
     } | Out-Null
-    Add-HTButton -Parent $row -Module $m -Text 'Opis kolumn' -Icon 'E946' -OnClick { param($m) Show-HTDataViewer -Title 'Kolumny pliku CSV - ustawienia skrzynek' -Data @(Get-HTMailboxSettingsCsvColumnHelp) -ExportName 'kolumny_ustawien_skrzynek' -Icon 'E946' } | Out-Null
+    Add-HTButton -Parent $row -Module $m -Text 'Opis kolumn' -Icon 'E946' -OnClick { param($m) Show-HTDataViewer -Title 'Kolumny pliku - ustawienia skrzynek' -Data @(Get-HTMailboxSettingsCsvColumnHelp) -ExportName 'kolumny_ustawien_skrzynek' -Icon 'E946' } | Out-Null
     Add-HTButton -Parent $row -Module $m -Text 'Wczytaj i sprawdź plik…' -Icon 'E8E5' -Primary -OnClick {
         param($m)
-        $path = Select-HTOpenFile -Title 'Plik CSV z ustawieniami skrzynek' -Filter 'CSV (*.csv)|*.csv'
+        $path = Select-HTOpenFile -Title 'Plik Excel albo CSV z ustawieniami skrzynek' -Filter 'Excel lub CSV (*.xlsx;*.csv)|*.xlsx;*.csv|Excel (*.xlsx)|*.xlsx|CSV (*.csv)|*.csv'
         if (-not $path) { return }
         $m.Data.Csv = New-Object System.Collections.Generic.List[object]
         $m.Data.CsvUnknown = @()
-        Invoke-HTQuery -Module $m -Name 'Sprawdzenie pliku CSV' -Service '' -ScriptBlock {
+        Invoke-HTQuery -Module $m -Name 'Sprawdzenie pliku' -Service '' -ScriptBlock {
             $rows = @(Import-HTCsvFile -Path $path)
             if ($rows.Count) { $m.Data.CsvUnknown = @(Get-HTMailboxSettingsCsvUnknownColumns -Columns @($rows[0].PSObject.Properties.Name)) }
             $n = 0

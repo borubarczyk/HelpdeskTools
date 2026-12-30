@@ -490,10 +490,8 @@ function Import-HTIdentityFile {
         [Parameter(Mandatory)][string]$Path,
         [string]$Column
     )
-    if ($Path -match '\.csv$') {
-        $firstLine = Get-Content -Path $Path -TotalCount 1 -Encoding utf8
-        $delimiter = if ($firstLine -match ';') { ';' } else { ',' }
-        $rows = @(Import-Csv -Path $Path -Delimiter $delimiter -Encoding utf8)
+    if ($Path -match '\.(csv|xlsx)$') {
+        $rows = @(Import-HTCsvFile -Path $Path)
         if ($rows.Count -eq 0) { return @() }
         $columns = @($rows[0].PSObject.Properties.Name)
         if (-not $Column) {
@@ -507,9 +505,14 @@ function Import-HTIdentityFile {
     return Split-HTInputList -Text (Get-Content -Path $Path -Raw -Encoding utf8)
 }
 
-# Wiersze pliku CSV (separator ; albo , wykrywany z nagłówka, UTF-8); puste wiersze są pomijane
+# Wiersze pliku CSV (separator ; albo , wykrywany z nagłówka, UTF-8) albo Excel (.xlsx - pierwszy arkusz); puste wiersze są pomijane
 function Import-HTCsvFile {
     param ([Parameter(Mandatory)][string]$Path)
+    if ($Path -match '\.xlsx$') {
+        if (-not (Get-Command -Name Import-HTXlsxFile -ErrorAction Ignore)) { throw 'Odczyt plików Excel (.xlsx) wymaga modułu Excel programu.' }
+        return @(Import-HTXlsxFile -Path $Path)
+    }
+    if ($Path -match '\.xls$') { throw 'Starszy format Excela (.xls) nie jest obsługiwany - zapisz plik jako .xlsx (Skoroszyt programu Excel) albo CSV.' }
     $first = Get-Content -LiteralPath $Path -TotalCount 1 -Encoding utf8
     $delimiter = if ($first -match ';') { ';' } else { ',' }
     return @(Import-Csv -LiteralPath $Path -Delimiter $delimiter -Encoding utf8 | Where-Object { @($_.PSObject.Properties | Where-Object { "$($_.Value)".Trim() }).Count -gt 0 })

@@ -191,7 +191,7 @@ function Edit-HTTenantProfile {
 
 function Import-HTTenantProfilesInteractive {
     # Import profili z CSV: podgląd błędów, wybór - zastąpić czy pominąć profile o tych samych nazwach. Zwraca $true po zapisie.
-    $path = Select-HTOpenFile -Title 'Import profili tenantów' -Filter 'CSV (*.csv)|*.csv|Wszystkie pliki (*.*)|*.*'
+    $path = Select-HTOpenFile -Title 'Import profili tenantów' -Filter 'Excel lub CSV (*.xlsx;*.csv)|*.xlsx;*.csv|Wszystkie pliki (*.*)|*.*'
     if (-not $path) { return $false }
     try { $import = Import-HTTenantProfilesCsv -Path $path }
     catch { Show-HTError 'Nie odczytano pliku CSV.' $_; return $false }
@@ -220,7 +220,7 @@ function Import-HTTenantProfilesInteractive {
 function Export-HTTenantProfilesInteractive {
     $profiles = @(Get-HTTenantProfiles)
     if ($profiles.Count -eq 0) { Show-HTWarning 'Brak profili do eksportu.'; return }
-    $path = Select-HTSaveFile -Title 'Eksport profili tenantów' -Filter 'CSV (*.csv)|*.csv' -FileName ("Profile_tenantow_{0:yyyyMMdd}.csv" -f (Get-Date)) -DefaultExt '.csv'
+    $path = Select-HTSaveFile -Title 'Eksport profili tenantów' -Filter 'Excel (*.xlsx)|*.xlsx|CSV - Excel (*.csv)|*.csv' -FileName ("Profile_tenantow_{0:yyyyMMdd}.xlsx" -f (Get-Date)) -DefaultExt '.xlsx'
     if (-not $path) { return }
     try { Export-HTTenantProfilesCsv -Profiles $profiles -Path $path; Show-HTToast "Zapisano profile ($($profiles.Count)): $path" 'ok' 6 }
     catch { Show-HTError 'Nie zapisano pliku.' $_ }
