@@ -2700,7 +2700,7 @@ function Set-HTLoginDeviceCode {
         try {
             $State.Window.FindName('code').Text = $code
             $State.Window.FindName('info').Text = "Kod jest wpisany na stronie (i w schowku) - kliknij «Dalej», podaj konto i zaloguj się. Kod jest ważny kilkanaście minut."
-            $State.WebView.Source = [uri]$url
+            Set-HTLoginWebViewSource -State $State -Url $url
             Set-HTStatus -Text "Logowanie kodem: dokończ w oknie logowania programu"
             Write-Log -Message 'Logowanie kodem w oknie programu (WebView2, pusty profil) - kod wpisany na stronie i skopiowany do schowka.' -Type 'Info'
             return $true
@@ -2852,6 +2852,27 @@ function Initialize-HTWebView2 {
     return $script:WebView2Ready
 }
 
+function Invoke-HTWithDispatcherContext {
+    <#
+        Blok z kontekstem synchronizacji okna (WPF). Akcje programu działają bez niego (Invoke-HTWithoutSyncContext - Graph, PnP),
+        a WebView2 uruchamia się asynchronicznie: bez kontekstu dalszy ciąg startu trafia do puli wątków i silnik nigdy nie
+        kończy uruchamiania. Z kontekstem - wraca do wątku okna (przetwarzanego w trakcie czekania na logowanie).
+    #>
+    param([Parameter(Mandatory, Position = 0)][scriptblock]$HTDispatcherBlock)
+    $htPrevious = [System.Threading.SynchronizationContext]::Current
+    [System.Threading.SynchronizationContext]::SetSynchronizationContext((New-Object System.Windows.Threading.DispatcherSynchronizationContext([System.Windows.Threading.Dispatcher]::CurrentDispatcher)))
+    try { & $HTDispatcherBlock }
+    finally { [System.Threading.SynchronizationContext]::SetSynchronizationContext($htPrevious) }
+}
+
+function Set-HTLoginWebViewSource {
+    # Strona w oknie logowania (z kontekstem okna - zob. Invoke-HTWithDispatcherContext)
+    param([Parameter(Mandatory)][hashtable]$State, [Parameter(Mandatory)][string]$Url)
+    $htWebView = $State.WebView
+    $htUri = [uri]$Url
+    Invoke-HTWithDispatcherContext { $htWebView.Source = $htUri }
+}
+
 function Show-HTLoginWebView {
     <#
         Okno logowania kodem: kod (z kopiowaniem), strona logowania Microsoft w WebView2 z pustym profilem w pamięci
@@ -2930,6 +2951,8 @@ function Show-HTLoginWebView {
     $State.WebView = $wv
     $State.Folder = $folder
     $w.Show()
+    # Uruchomienie silnika od razu (zanim przyjdzie kod) - z kontekstem okna, inaczej start nigdy się nie kończy
+    Invoke-HTWithDispatcherContext { [void]$wv.EnsureCoreWebView2Async() }
     return $w
 }
 

@@ -292,7 +292,7 @@ try {
     if ($wvInstalled -and (Initialize-HTWebView2 -NoPrompt)) {
         $wvState = [hashtable]::Synchronized(@{ App = $true; Title = 'Test'; Cancelled = $false; Reason = ''; Done = $false; DeviceCode = 'ABCD12345'; AccountHint = 'test@firma.pl'; Window = $null; WebView = $null })
         [void](Show-HTLoginWebView -State $wvState)
-        $wvState.WebView.Source = [uri]'about:blank'
+        Set-HTLoginWebViewSource -State $wvState -Url 'about:blank'
         $limit = [datetime]::Now.AddSeconds(30)
         while ($null -eq $wvState.WebView.CoreWebView2 -and -not $wvState['WebViewError'] -and [datetime]::Now -lt $limit) { Update-HTUi; Start-Sleep -Milliseconds 100 }
         # Uruchomienie silnika zależy od sesji Windows (maszyna CI bez pulpitu użytkownika) - informacja, nie błąd;
