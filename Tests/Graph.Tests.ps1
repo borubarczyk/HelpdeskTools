@@ -1054,3 +1054,41 @@ Describe "Intune: stan migracji z hybrydy do Entra ID" {
         Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -like 'deviceManagement/managedDevices*joinType*' -and $Beta -and $All }
     }
 }
+
+Describe "Intune: ustawienia z GPO do przeniesienia" {
+    It "ustawienia z oceną obsługi w Intune, zakres, CSP, rozszerzenia nieobsługiwane; liczby" {
+        $report = [PSCustomObject]@{ id = 'r1'; displayName = 'Zabezpieczenia'; groupPolicyObjectId = '{AAAAAAAA-1111-2222-3333-444444444444}' }
+        $settings = @(
+            [PSCustomObject]@{ settingCategory = 'Windows Components/BitLocker'; settingName = 'Require additional authentication'; settingValue = '1'; settingValueDisplay = 'Enabled'; settingScope = 'device'; mdmSupportedState = 'supported'; mdmCspName = 'BitLocker'; mdmMinimumOSVersion = 17763; settingType = 'policy' }
+            [PSCustomObject]@{ settingCategory = 'Internet Explorer'; settingName = 'Stara opcja IE'; settingValue = '0'; settingScope = 'user'; mdmSupportedState = 'deprecated'; settingType = 'policy' }
+            [PSCustomObject]@{ settingCategory = 'System'; settingName = 'Nieobsługiwane'; settingValue = '5'; settingValueDisplayUnits = 'min'; settingScope = 'device'; mdmSupportedState = 'unsupported'; settingType = 'policy' }
+        )
+        $ext = @([PSCustomObject]@{ extensionType = 'Drive Maps'; nodeName = 'Z:'; namespaceUrl = 'http://www.microsoft.com/GroupPolicy/Settings/DriveMaps'; settingScope = 'user' })
+        $rows = @(ConvertTo-HTGpoSettingRows -Report $report -Settings $settings -Extensions $ext)
+        $rows.Count | Should -Be 4
+        $rows[0].'Obsługa w Intune' | Should -Be 'Obsługiwane'
+        $rows[0].Wartość | Should -Be 'Enabled'
+        $rows[0].Zakres | Should -Be 'Komputer'
+        $rows[0].'CSP (Intune)' | Should -Be 'BitLocker'
+        $rows[0].'Id GPO' | Should -Be 'aaaaaaaa-1111-2222-3333-444444444444'
+        $rows[1].__flag | Should -Be 'muted'
+        $rows[2].Wartość | Should -Be '5 min'
+        $rows[2].__flag | Should -Be 'warn'
+        $rows[3].Ustawienie | Should -Be 'Drive Maps: Z:'
+        $rows[3].'Obsługa w Intune' | Should -Be 'Nieobsługiwane (rozszerzenie)'
+        $s = Get-HTGpoSettingStats -Rows $rows
+        $s.Gpo | Should -Be 1
+        $s.Settings | Should -Be 4
+        $s.Supported | Should -Be 1
+        $s.SupportedPct | Should -Be 25
+        $s.Unsupported | Should -Be 2
+        $s.Deprecated | Should -Be 1
+    }
+    It "pobieranie ustawień i rozszerzeń raportu (beta, stronicowanie)" {
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest { @() }
+        Get-HTGpoSettingMappings -ReportId 'r 1' | Out-Null
+        Get-HTGpoUnsupportedExtensions -ReportId 'r1' | Out-Null
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -eq 'deviceManagement/groupPolicyMigrationReports/r%201/groupPolicySettingMappings' -and $Beta -and $All }
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -like '*/r1/unsupportedGroupPolicyExtensions' -and $Beta }
+    }
+}

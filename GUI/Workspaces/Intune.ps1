@@ -78,6 +78,54 @@ Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.devices
     Add-HTLabel -Parent $row -Hint -Text 'Filtr kolumny «Etap migracji» - np. tylko komputery gotowe do migracji; prawy przycisk - zaznaczenie na liście urządzeń (akcje na fali), numery seryjne.' | Out-Null
     Add-HTMigrationRowActions -Module $m
 }
+
+Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.gposettings' -Title 'Ustawienia z GPO do przeniesienia' -Icon 'E8A5' -Service 'Graph' `
+    -Description 'Co jeszcze siedzi w GPO: każde ustawienie z raportów «Analiza zasad grupy» z oceną Microsoftu - obsługiwane w Intune (z nazwą CSP i minimalną wersją Windows), nieobsługiwane albo przestarzałe - oraz rozszerzenia GPO, których Intune nie przeniesie (np. mapowanie dysków, drukarki, zadania). Eksport do Excela to gotowy plan przeniesienia ustawień.' -Build {
+    param($m)
+    foreach ($t in @(@('gpo', 'GPO', 'E8A5'), @('settings', 'Ustawienia', 'E713'), @('supported', 'Obsługiwane w Intune', 'E73E'), @('unsupported', 'Nieobsługiwane', 'E7BA'), @('deprecated', 'Przestarzałe', 'E711'))) {
+        Add-HTStatTile -Module $m -Key $t[0] -Label $t[1] -Icon $t[2] | Out-Null
+    }
+    $row = Add-HTToolbarRow -Module $m
+    $m.C.Active = Add-HTCheckBox -Parent $row -Text 'Tylko aktywne GPO wg listy (z «Analiza zasad grupy (GPO)»)'
+    Add-HTLabel -Parent $row -Text 'Pokaż:' | Out-Null
+    $m.C.Show = Add-HTComboBox -Parent $row -Items @('Wszystkie ustawienia', 'Nieobsługiwane i przestarzałe', 'Obsługiwane w Intune') -Width 220
+    Add-HTButton -Parent $row -Module $m -Text 'Pobierz ustawienia' -Icon 'E896' -Primary -OnClick {
+        param($m)
+        $list = $null
+        if (Test-HTChecked $m.C.Active) {
+            $gpoModule = Get-HTModuleInstance -Key 'int.gpanalytics'
+            $list = if ($gpoModule) { $gpoModule.Data.GpoList } else { $null }
+            if (-not $list) { Show-HTWarning 'Wczytaj listę GPO w module «Analiza zasad grupy (GPO)» (Intune > Porządki) albo odznacz «Tylko aktywne GPO».'; return }
+        }
+        $cache = [hashtable]::Synchronized(@{ Stats = $null })
+        Invoke-HTQuery -Module $m -Name 'Ustawienia z GPO' -Background -Arguments @{ List = $list; Show = [int]$m.C.Show.SelectedIndex; Cache = $cache } -ScriptBlock {
+            param($a)
+            $reports = @(Get-HTGpoAnalyticsReports)
+            if ($a.List) { $reports = @($reports | Where-Object { $g = $a.List.Map[(ConvertTo-HTGpoId $_.groupPolicyObjectId)]; $g -and $g.Active -ne $false }) }
+            $all = New-Object System.Collections.Generic.List[object]
+            $i = 0
+            foreach ($r in $reports) {
+                $i++
+                Write-Progress -Activity 'Ustawienia z GPO' -Status "$($r.displayName) ($i/$($reports.Count))" -PercentComplete ([int](100 * $i / [Math]::Max(1, $reports.Count)))
+                foreach ($row in @(ConvertTo-HTGpoSettingRows -Report $r -Settings @(Get-HTGpoSettingMappings -ReportId $r.id) -Extensions @(Get-HTGpoUnsupportedExtensions -ReportId $r.id))) { $all.Add($row) }
+            }
+            $a.Cache.Stats = Get-HTGpoSettingStats -Rows $all.ToArray()
+            switch ($a.Show) {
+                1 { $all | Where-Object { $_.'Obsługa w Intune' -notlike 'Obsługiwane*' } }
+                2 { $all | Where-Object { $_.'Obsługa w Intune' -like 'Obsługiwane*' } }
+                default { $all }
+            }
+        } | Out-Null
+        $s = $cache.Stats
+        if (-not $s) { return }
+        Set-HTStatTile -Module $m -Key 'gpo' -Value ([string]$s.Gpo)
+        Set-HTStatTile -Module $m -Key 'settings' -Value ([string]$s.Settings)
+        Set-HTStatTile -Module $m -Key 'supported' -Value "$($s.SupportedPct)%" -Tone $(if ($s.SupportedPct -ge 90) { 'ok' } elseif ($s.SupportedPct -ge 60) { 'warn' } else { 'crit' }) -Label "Obsługiwane w Intune ($($s.Supported))"
+        Set-HTStatTile -Module $m -Key 'unsupported' -Value ([string]$s.Unsupported) -Tone $(if ($s.Unsupported) { 'warn' } else { 'ok' })
+        Set-HTStatTile -Module $m -Key 'deprecated' -Value ([string]$s.Deprecated) -Tone $(if ($s.Deprecated) { 'off' } else { 'ok' })
+    } | Out-Null
+    Add-HTLabel -Parent $row -Hint -Text 'Żółte - nieobsługiwane (szukaj zamiennika: skrypt, aplikacja, zasada w katalogu ustawień), szare - przestarzałe. Eksport do Excela - plan migracji.' | Out-Null
+}
 #endregion
 
 #region Urządzenie
@@ -576,6 +624,14 @@ Register-HTModule -Workspace 'Intune' -Category 'Porządki' -Key 'int.gpanalytic
     $m.ResultHint = 'Prawy przycisk - usunięcie raportu, kopiowanie Id GPO; GPO w Active Directory zostają bez zmian'
     Add-HTRowAction -Module $m -Text 'Usuń raport' -Icon 'E74D' -Danger -Action { param($m, $rows) Remove-HTGpoAnalyticsInteractive -Module $m -Rows $rows }
     Add-HTRowAction -Module $m -Text 'Kopiuj Id GPO' -Icon 'E8C8' -Action { param($m, $rows) Set-HTClipboard (@($rows | ForEach-Object { $_.'Id GPO' }) -join "`r`n"); Show-HTToast "Skopiowano: $(@($rows).Count)." 'ok' }
+    Add-HTRowAction -Module $m -Text 'Pokaż ustawienia GPO' -Icon 'E713' -Action {
+        param($m, $rows)
+        $data = @(foreach ($r in @($rows | Where-Object { $_.__reportId } | Select-Object -First 5)) {
+                $report = [PSCustomObject]@{ id = $r.__reportId; displayName = $r.Raport; groupPolicyObjectId = $r.'Id GPO' }
+                ConvertTo-HTGpoSettingRows -Report $report -Settings @(Get-HTGpoSettingMappings -ReportId $r.__reportId) -Extensions @(Get-HTGpoUnsupportedExtensions -ReportId $r.__reportId)
+            })
+        Show-HTDataViewer -Title 'Ustawienia GPO' -Description 'Obsługa w Intune według analizy Microsoftu; pełna lista wszystkich GPO: Intune > Migracja > «Ustawienia z GPO do przeniesienia».' -Data $data -ExportName 'ustawienia_gpo' -Icon 'E713'
+    }
 }
 
 function Remove-HTGpoAnalyticsInteractive {

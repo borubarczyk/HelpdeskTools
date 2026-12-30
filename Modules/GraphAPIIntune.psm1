@@ -891,3 +891,75 @@ function Get-HTMigrationStats {
     }
 }
 #endregion
+
+#region Migracja: ustawienia z GPO (co przenieść do Intune)
+$script:GpoMdmSupport = @{ supported = 'Obsługiwane'; unsupported = 'Nieobsługiwane'; deprecated = 'Przestarzałe'; unknown = 'Nieznane' }
+
+# Ustawienia raportu analizy zasad grupy (każde ustawienie GPO z oceną obsługi w Intune / CSP)
+function Get-HTGpoSettingMappings {
+    param([Parameter(Mandatory)][string]$ReportId)
+    return @(Invoke-HTGraphRequest -Uri "deviceManagement/groupPolicyMigrationReports/$([uri]::EscapeDataString($ReportId))/groupPolicySettingMappings" -Beta -All)
+}
+
+# Rozszerzenia GPO, których Intune nie obsługuje (np. mapowanie dysków, drukarki, skrypty z preferencji)
+function Get-HTGpoUnsupportedExtensions {
+    param([Parameter(Mandatory)][string]$ReportId)
+    return @(Invoke-HTGraphRequest -Uri "deviceManagement/groupPolicyMigrationReports/$([uri]::EscapeDataString($ReportId))/unsupportedGroupPolicyExtensions" -Beta -All)
+}
+
+function ConvertTo-HTGpoSettingRows {
+    <#
+        Wiersze ustawień jednego raportu GPO: kategoria, ustawienie, wartość, zakres (komputer / użytkownik), obsługa w Intune
+        (obsługiwane, nieobsługiwane - żółte, przestarzałe - szare), CSP i minimalna wersja Windows; rozszerzenia nieobsługiwane.
+    #>
+    param([Parameter(Mandatory)]$Report, [AllowEmptyCollection()][object[]]$Settings = @(), [AllowEmptyCollection()][object[]]$Extensions = @())
+    $scope = { param($v) switch ([string]$v) { 'device' { 'Komputer' } 'user' { 'Użytkownik' } default { '' } } }
+    $gpoId = ConvertTo-HTGpoId $Report.groupPolicyObjectId
+    foreach ($s in @($Settings | Where-Object { $_ })) {
+        $state = ([string]$s.mdmSupportedState).ToLowerInvariant()
+        [PSCustomObject]@{
+            GPO                   = [string]$Report.displayName
+            Kategoria             = [string]$s.settingCategory
+            Ustawienie            = [string]$s.settingName
+            Wartość               = $(if ($s.settingValueDisplay) { [string]$s.settingValueDisplay } elseif ($s.settingValueDisplayUnits) { "$($s.settingValue) $($s.settingValueDisplayUnits)" } else { [string]$s.settingValue })
+            Zakres                = & $scope $s.settingScope
+            'Obsługa w Intune'    = $(if ($script:GpoMdmSupport.ContainsKey($state)) { $script:GpoMdmSupport[$state] } else { [string]$s.mdmSupportedState })
+            'CSP (Intune)'        = [string]$s.mdmCspName
+            'Min. wersja Windows' = $(if ($s.mdmMinimumOSVersion) { [string]$s.mdmMinimumOSVersion } else { '' })
+            Typ                   = [string]$s.settingType
+            'Id GPO'              = $gpoId
+            __flag                = $(switch ($state) { 'unsupported' { 'warn' } 'deprecated' { 'muted' } default { '' } })
+        }
+    }
+    foreach ($x in @($Extensions | Where-Object { $_ })) {
+        [PSCustomObject]@{
+            GPO                   = [string]$Report.displayName
+            Kategoria             = 'Rozszerzenie GPO (preferencje)'
+            Ustawienie            = $(if ($x.nodeName) { "$($x.extensionType): $($x.nodeName)" } else { [string]$x.extensionType })
+            Wartość               = [string]$x.namespaceUrl
+            Zakres                = & $scope $x.settingScope
+            'Obsługa w Intune'    = 'Nieobsługiwane (rozszerzenie)'
+            'CSP (Intune)'        = ''
+            'Min. wersja Windows' = ''
+            Typ                   = 'extension'
+            'Id GPO'              = $gpoId
+            __flag                = 'warn'
+        }
+    }
+}
+
+# Liczby do kafelków: GPO, ustawienia, obsługiwane (%), nieobsługiwane, przestarzałe
+function Get-HTGpoSettingStats {
+    param([AllowEmptyCollection()][object[]]$Rows = @())
+    $count = { param([string]$State) @($Rows | Where-Object { $_.'Obsługa w Intune' -like "$State*" }).Count }
+    $supported = & $count 'Obsługiwane'
+    return [ordered]@{
+        Gpo          = @($Rows | ForEach-Object { $_.'Id GPO' } | Select-Object -Unique).Count
+        Settings     = $Rows.Count
+        Supported    = $supported
+        SupportedPct = $(if ($Rows.Count) { [int][Math]::Round(100.0 * $supported / $Rows.Count) } else { 0 })
+        Unsupported  = & $count 'Nieobsługiwane'
+        Deprecated   = & $count 'Przestarzałe'
+    }
+}
+#endregion
