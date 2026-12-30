@@ -1073,3 +1073,129 @@ function Get-HTIntunePolicyDeviceStatuses {
     }
 }
 #endregion
+
+#region Migracja: grupy urządzeń na fale (reguły dynamiczne) i podwójne obiekty
+<#
+    Reguła grupy dynamicznej urządzeń (Entra ID P1) z warunków łączonych «and»: -Join ServerAd (hybryda) / AzureAd (Entra ID),
+    -WindowsOnly, -GroupTag (Autopilot, [OrderID]), -AutopilotOnly ([ZTDId]), -NamePrefix, -IntuneManaged (aplikacja MDM Intune).
+#>
+function New-HTDeviceGroupRule {
+    param([ValidateSet('', 'ServerAd', 'AzureAd')][string]$Join = '', [switch]$WindowsOnly, [string]$GroupTag = '', [switch]$AutopilotOnly, [string]$NamePrefix = '', [switch]$IntuneManaged)
+    $clean = { param([string]$v) ($v -replace '["\\]', '').Trim() }
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ($WindowsOnly) { $parts.Add('(device.deviceOSType -eq "Windows")') }
+    if ($Join -eq 'ServerAd') { $parts.Add('(device.deviceTrustType -eq "ServerAD")') }
+    elseif ($Join -eq 'AzureAd') { $parts.Add('(device.deviceTrustType -eq "AzureAD")') }
+    $tag = & $clean $GroupTag
+    if ($tag) { $parts.Add("(device.devicePhysicalIds -any (_ -eq ""[OrderID]:$tag""))") }
+    if ($AutopilotOnly -and -not $tag) { $parts.Add('(device.devicePhysicalIds -any (_ -startsWith "[ZTDId]"))') }
+    $prefix = & $clean $NamePrefix
+    if ($prefix) { $parts.Add("(device.displayName -startsWith ""$prefix"")") }
+    if ($IntuneManaged) { $parts.Add('(device.deviceManagementAppId -eq "0000000a-0000-0000-c000-000000000000")') }
+    if ($parts.Count -eq 0) { throw 'Wybierz co najmniej jeden warunek reguły.' }
+    return ($parts -join ' and ')
+}
+
+# Podgląd członków reguły po stronie programu (te same warunki na danych urządzeń Entra ID - bez czekania na przetworzenie grupy)
+function Test-HTDeviceGroupRuleMatch {
+    param([Parameter(Mandatory)]$Device, [string]$Join = '', [switch]$WindowsOnly, [string]$GroupTag = '', [switch]$AutopilotOnly, [string]$NamePrefix = '', [switch]$IntuneManaged)
+    $ids = @($Device.physicalIds | ForEach-Object { [string]$_ })
+    if ($WindowsOnly -and "$($Device.operatingSystem)" -notmatch '^Windows') { return $false }
+    if ($Join -and "$($Device.trustType)" -ne $Join) { return $false }
+    $tag = ($GroupTag -replace '["\\]', '').Trim()
+    if ($tag -and -not @($ids | Where-Object { $_ -ieq "[OrderID]:$tag" }).Count) { return $false }
+    if ($AutopilotOnly -and -not $tag -and -not @($ids | Where-Object { $_ -like '`[ZTDId`]*' }).Count) { return $false }
+    $prefix = ($NamePrefix -replace '["\\]', '').Trim()
+    if ($prefix -and -not ([string]$Device.displayName).StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    if ($IntuneManaged -and -not $Device.isManaged) { return $false }
+    return $true
+}
+
+# Urządzenia Entra ID z danymi do reguł (identyfikatory fizyczne: group tag, Autopilot)
+function Get-HTEntraDevicesForRules {
+    return @(Invoke-HTGraphRequest -Uri 'devices?$select=id,deviceId,displayName,operatingSystem,operatingSystemVersion,trustType,isManaged,physicalIds,approximateLastSignInDateTime,accountEnabled,registrationDateTime&$top=999' -All)
+}
+
+# Podgląd członków reguły: wiersze urządzeń spełniających warunki (-Options: Join, WindowsOnly, GroupTag, AutopilotOnly, NamePrefix, IntuneManaged)
+function Get-HTDeviceGroupRulePreview {
+    param([AllowEmptyCollection()][object[]]$Devices = @(), [hashtable]$Options = @{})
+    foreach ($d in $Devices) {
+        if (-not (Test-HTDeviceGroupRuleMatch -Device $d @Options)) { continue }
+        $ids = @($d.physicalIds | ForEach-Object { [string]$_ })
+        $tag = @($ids | Where-Object { $_ -like '`[OrderID`]:*' } | ForEach-Object { $_.Substring(10) }) -join ', '
+        [PSCustomObject]@{
+            Komputer             = [string]$d.displayName
+            Dołączenie           = $(switch ([string]$d.trustType) { 'ServerAd' { 'Hybryda (AD + Entra)' } 'AzureAd' { 'Entra ID' } 'Workplace' { 'Zarejestrowane (BYOD)' } default { [string]$d.trustType } })
+            System               = "$($d.operatingSystem) $($d.operatingSystemVersion)".Trim()
+            'Group tag'          = $tag
+            Autopilot            = [bool]@($ids | Where-Object { $_ -like '`[ZTDId`]*' }).Count
+            'Zarządzane (MDM)'   = [bool]$d.isManaged
+            'Ostatnie logowanie' = $d.approximateLastSignInDateTime
+            Włączone             = [bool]$d.accountEnabled
+            Id                   = [string]$d.id
+            __flag               = $(if (-not $d.accountEnabled) { 'muted' } else { '' })
+        }
+    }
+}
+
+# Istniejące dynamiczne grupy urządzeń (reguła z «device.»)
+function Get-HTDynamicDeviceGroups {
+    $groups = @(Invoke-HTGraphRequest -Uri "groups?`$filter=groupTypes/any(c:c eq 'DynamicMembership')&`$select=id,displayName,description,membershipRule,membershipRuleProcessingState,createdDateTime&`$top=999" -All)
+    foreach ($g in @($groups | Where-Object { "$($_.membershipRule)" -match '\bdevice\.' })) {
+        [PSCustomObject]@{
+            Grupa          = [string]$g.displayName
+            Reguła         = [string]$g.membershipRule
+            Przetwarzanie  = $(if ("$($g.membershipRuleProcessingState)" -eq 'On') { 'włączone' } else { 'wstrzymane' })
+            Opis           = [string]$g.description
+            Utworzono      = $g.createdDateTime
+            Id             = [string]$g.id
+            __flag         = $(if ("$($g.membershipRuleProcessingState)" -ne 'On') { 'muted' } else { '' })
+        }
+    }
+}
+
+function New-HTDynamicDeviceGroup {
+    # Nowa grupa zabezpieczeń z dynamicznym członkostwem urządzeń (Group.ReadWrite.All, Entra ID P1) - do przypisań Intune
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Rule, [string]$Description = '')
+    $nick = (($Name -replace '[^A-Za-z0-9]', '').ToLowerInvariant())
+    if (-not $nick) { $nick = 'grupa' }
+    if ($nick.Length -gt 40) { $nick = $nick.Substring(0, 40) }
+    $body = @{ displayName = $Name; description = $Description; mailEnabled = $false; mailNickname = "$nick$(Get-Random -Minimum 1000 -Maximum 9999)"; securityEnabled = $true; groupTypes = @('DynamicMembership'); membershipRule = $Rule; membershipRuleProcessingState = 'On' }
+    return Invoke-HTGraphRequest -Uri 'groups' -Method POST -Body $body
+}
+
+<#
+    Podwójne obiekty komputera po migracji: ta sama nazwa w Entra ID jako hybryda (stary obiekt z AD) i jako Entra ID
+    (nowy po ponownej instalacji) albo kilka obiektów Entra ID. Zalecenie dla każdego obiektu - nowszy zostaje.
+#>
+function Find-HTDuplicateDeviceObjects {
+    param([AllowEmptyCollection()][object[]]$Entra = @(), [AllowEmptyCollection()][object[]]$Intune = @())
+    $managed = @{}
+    foreach ($d in $Intune) { if ($d.azureADDeviceId) { $managed[([string]$d.azureADDeviceId).ToLowerInvariant()] = $d } }
+    $groups = @($Entra | Where-Object { $_.displayName -and "$($_.trustType)" -in 'ServerAd', 'AzureAd' } | Group-Object -Property { ([string]$_.displayName).ToUpperInvariant() } | Where-Object { $_.Count -gt 1 })
+    foreach ($g in $groups) {
+        $sorted = @($g.Group | Sort-Object -Property @{ Expression = { $t = Get-HTDaysSince $_.approximateLastSignInDateTime; if ($null -eq $t) { [int]::MaxValue } else { $t } } })
+        $newest = $sorted[0]
+        foreach ($d in $sorted) {
+            $isNewest = [object]::ReferenceEquals($d, $newest)
+            $hybrid = "$($d.trustType)" -eq 'ServerAd'
+            $m = $managed[([string]$d.deviceId).ToLowerInvariant()]
+            $advice = if ($isNewest) { 'najnowszy - zostaw' } elseif ($hybrid) { 'stary obiekt hybrydowy - wyłącz albo usuń komputer w AD (synchronizacja usunie go z Entra ID)' } else { 'starszy obiekt Entra ID - wyłącz, po okresie obserwacji usuń' }
+            [PSCustomObject]@{
+                Komputer             = [string]$d.displayName
+                Obiekt               = $(if ($hybrid) { 'Hybryda (AD + Entra)' } else { 'Entra ID' })
+                'Ostatnie logowanie' = $d.approximateLastSignInDateTime
+                Włączony             = [bool]$d.accountEnabled
+                Intune               = [bool]$m
+                'Synchronizacja Intune' = $(if ($m) { $m.lastSyncDateTime } else { $null })
+                Zarejestrowano       = $d.registrationDateTime
+                Zalecenie            = $advice
+                Id                   = [string]$d.id
+                __hybrid             = $hybrid
+                __stale              = -not $isNewest
+                __flag               = $(if ($isNewest) { '' } elseif (-not $d.accountEnabled) { 'muted' } else { 'warn' })
+            }
+        }
+    }
+}
+#endregion

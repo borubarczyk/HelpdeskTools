@@ -140,8 +140,8 @@ Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.policie
         param($m)
         $platform = [string]$m.C.Platform.SelectedItem
         if ($platform -eq 'Wszystkie') { $platform = '' }
-        $count = Invoke-HTQuery -Module $m -Name 'Profile i zasady Intune' -Background -Arguments @{ Platform = $platform } -ScriptBlock { param($a) Get-HTIntunePolicyOverview -Platform $a.Platform | Sort-Object Rodzaj, Nazwa }
-        $rows = @($m.Table.Rows | ForEach-Object { $_['__obj'] } | Where-Object { $_ -isnot [System.DBNull] })
+        Invoke-HTQuery -Module $m -Name 'Profile i zasady Intune' -Background -Arguments @{ Platform = $platform } -ScriptBlock { param($a) Get-HTIntunePolicyOverview -Platform $a.Platform | Sort-Object Rodzaj, Nazwa } | Out-Null
+        $rows = @(Get-HTResultSelection -Module $m -AllVisible)
         Set-HTStatTile -Module $m -Key 'total' -Value ([string]$rows.Count)
         $unassigned = @($rows | Where-Object { -not $_.Przypisano }).Count
         $errors = @($rows | Where-Object { $_.Błąd }).Count
@@ -161,6 +161,120 @@ Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.policie
     $m.Data.ShowDevices = $showDevices
     Add-HTRowAction -Module $m -Text 'Urządzenia z błędem lub konfliktem' -Icon 'E7BA' -Action { param($m, $rows) & $m.Data.ShowDevices $m $rows 'problems' }
     Add-HTRowAction -Module $m -Text 'Wszystkie urządzenia zasady' -Icon 'E7F8' -Action { param($m, $rows) & $m.Data.ShowDevices $m $rows 'all' }
+}
+
+function Get-HTWaveRuleOptions {
+    # Warunki reguły z paska modułu «Grupy urządzeń na fale migracji»
+    param([Parameter(Mandatory)][hashtable]$Module)
+    $c = $Module.C
+    return @{
+        Join          = @('', 'ServerAd', 'AzureAd')[[Math]::Max(0, [int]$c.Join.SelectedIndex)]
+        WindowsOnly   = [bool](Test-HTChecked $c.Windows)
+        GroupTag      = ([string]$c.Tag.Text).Trim()
+        AutopilotOnly = [bool](Test-HTChecked $c.Autopilot)
+        NamePrefix    = ([string]$c.Prefix.Text).Trim()
+        IntuneManaged = [bool](Test-HTChecked $c.Managed)
+    }
+}
+
+function Update-HTWaveRuleText {
+    param([Parameter(Mandatory)][hashtable]$Module)
+    $o = Get-HTWaveRuleOptions $Module
+    $Module.C.Rule.Text = try { New-HTDeviceGroupRule @o } catch { $_.Exception.Message }
+}
+
+Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.waves' -Title 'Grupy urządzeń na fale migracji' -Icon 'E902' -Service 'Graph' `
+    -Description 'Dynamiczne grupy urządzeń do przypisań Intune i fal migracji: warunki z listy (hybryda albo Entra ID, Windows, group tag Autopilot, tylko urządzenia z Autopilot, początek nazwy, zarządzane w Intune), gotowa reguła członkostwa, podgląd członków przed utworzeniem grupy i lista istniejących dynamicznych grup urządzeń. Wymaga Entra ID P1.' -Build {
+    param($m)
+    $row = Add-HTToolbarRow -Module $m -Title 'Warunki'
+    Add-HTLabel -Parent $row -Text 'Dołączenie:' | Out-Null
+    $m.C.Join = Add-HTComboBox -Parent $row -Items @('Dowolne', 'Hybryda (AD + Entra)', 'Entra ID') -Width 170
+    $m.C.Windows = Add-HTCheckBox -Parent $row -Text 'Windows' -Checked $true
+    Add-HTLabel -Parent $row -Text 'Group tag:' | Out-Null
+    $m.C.Tag = Add-HTTextBox -Parent $row -Width 130 -Placeholder 'np. Fala1'
+    $m.C.Autopilot = Add-HTCheckBox -Parent $row -Text 'Tylko z Autopilot'
+    Add-HTLabel -Parent $row -Text 'Nazwa zaczyna się od:' | Out-Null
+    $m.C.Prefix = Add-HTTextBox -Parent $row -Width 110 -Placeholder 'np. PC-'
+    $m.C.Managed = Add-HTCheckBox -Parent $row -Text 'Zarządzane w Intune'
+    $row2 = Add-HTToolbarRow -Module $m -Title 'Reguła'
+    $m.C.Rule = Add-HTTextBox -Parent $row2 -Width 620
+    $m.C.Rule.IsReadOnly = $true
+    foreach ($c in @($m.C.Windows, $m.C.Autopilot, $m.C.Managed)) { Register-HTControlHandler -Control $c -EventName 'Click' -Module $m -Action { param($m) Update-HTWaveRuleText $m } }
+    foreach ($c in @($m.C.Tag, $m.C.Prefix)) { Register-HTControlHandler -Control $c -EventName 'TextChanged' -Module $m -Action { param($m) Update-HTWaveRuleText $m } }
+    Register-HTControlHandler -Control $m.C.Join -EventName 'SelectionChanged' -Module $m -Action { param($m) Update-HTWaveRuleText $m }
+    Update-HTWaveRuleText $m
+    Add-HTButton -Parent $row2 -Module $m -Text 'Kopiuj regułę' -Icon 'E8C8' -NoRowMenu -OnClick { param($m) Set-HTClipboard ([string]$m.C.Rule.Text); Show-HTToast 'Skopiowano regułę członkostwa.' 'ok' } | Out-Null
+    $row3 = Add-HTToolbarRow -Module $m
+    Add-HTButton -Parent $row3 -Module $m -Text 'Podgląd członków' -Icon 'E7B3' -Primary -OnClick {
+        param($m)
+        $o = Get-HTWaveRuleOptions $m
+        try { New-HTDeviceGroupRule @o | Out-Null } catch { Show-HTWarning $_.Exception.Message; return }
+        Invoke-HTQuery -Module $m -Name 'Podgląd członków grupy urządzeń' -Background -Arguments @{ Options = $o } -ScriptBlock { param($a) Get-HTDeviceGroupRulePreview -Devices @(Get-HTEntraDevicesForRules) -Options $a.Options | Sort-Object Komputer } | Out-Null
+    } | Out-Null
+    Add-HTButton -Parent $row3 -Module $m -Text 'Utwórz grupę dynamiczną…' -Icon 'E710' -Create -OnClick {
+        param($m)
+        $o = Get-HTWaveRuleOptions $m
+        try { $rule = New-HTDeviceGroupRule @o } catch { Show-HTWarning $_.Exception.Message; return }
+        $suggest = if ($o.GroupTag) { "Urządzenia - $($o.GroupTag)" } elseif ($o.Join -eq 'ServerAd') { 'Urządzenia - hybryda' } elseif ($o.Join -eq 'AzureAd') { 'Urządzenia - Entra ID' } else { 'Urządzenia - fala' }
+        $form = Show-HTFormDialog -Title 'Nowa dynamiczna grupa urządzeń' -Icon 'E902' -OkText 'Utwórz' -Description "Reguła: $rule" -Fields @(
+            @{ Name = 'Name'; Label = 'Nazwa grupy'; Type = 'Text'; Default = $suggest; Required = $true }
+            @{ Name = 'Description'; Label = 'Opis'; Type = 'Text'; Default = 'Fala migracji - grupa dynamiczna urządzeń (Helpdesk Tools)' }
+        )
+        if (-not $form) { return }
+        if (-not (Assert-HTGraphScopes -Scopes @('Group.ReadWrite.All') -Feature 'Grupy dynamiczne urządzeń')) { return }
+        Invoke-HTAction -Name 'Utworzenie dynamicznej grupy urządzeń' -ScriptBlock {
+            $g = New-HTDynamicDeviceGroup -Name $form.Name -Rule $rule -Description $form.Description
+            Show-HTToast "Utworzono grupę «$($form.Name)». Członkowie pojawią się po przetworzeniu reguły (zwykle kilka minut)." 'ok'
+            Write-Log -Message "Utworzono dynamiczną grupę urządzeń $($form.Name) ($($g.id)): $rule" -Type 'Info'
+        }
+    } | Out-Null
+    Add-HTButton -Parent $row3 -Module $m -Text 'Istniejące grupy urządzeń' -Icon 'E8FD' -OnClick {
+        param($m)
+        Invoke-HTQuery -Module $m -Name 'Dynamiczne grupy urządzeń' -Background -ScriptBlock { Get-HTDynamicDeviceGroups | Sort-Object Grupa } | Out-Null
+    } | Out-Null
+    Add-HTLabel -Parent $row3 -Hint -Text 'Podgląd liczy członków po stronie programu z danych Entra ID - grupa w Entra ID wypełnia się po przetworzeniu reguły.' | Out-Null
+}
+
+Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.duplicates' -Title 'Podwójne obiekty komputerów' -Icon 'E8C8' -Service 'Graph' `
+    -Description 'Po ponownej instalacji komputer ma w Entra ID dwa obiekty: stary hybrydowy (z AD) i nowy Entra ID - albo kilka obiektów Entra ID. Lista komputerów z tą samą nazwą: nowszy obiekt (ostatnie logowanie) zostaje, starsze są do wyłączenia. Obiekty hybrydowe wyłącza się w lokalnym AD (synchronizacja), obiekty Entra ID - tutaj, z możliwością cofnięcia.' -Build {
+    param($m)
+    $row = Add-HTToolbarRow -Module $m
+    Add-HTButton -Parent $row -Module $m -Text 'Szukaj podwójnych obiektów' -Icon 'E721' -Primary -OnClick {
+        param($m)
+        Invoke-HTQuery -Module $m -Name 'Podwójne obiekty komputerów' -Background -ScriptBlock {
+            $entra = @(Get-HTEntraDevicesForRules)
+            $intune = @(Invoke-HTGraphRequest -Uri 'deviceManagement/managedDevices?$select=id,azureADDeviceId,lastSyncDateTime' -All)
+            Find-HTDuplicateDeviceObjects -Entra $entra -Intune $intune
+        } | Out-Null
+    } | Out-Null
+    Add-HTButton -Parent $row -Module $m -Text 'Zaznacz starsze obiekty' -Icon 'E8B3' -NoRowMenu -OnClick { param($m) $n = Select-HTResultRows -Module $m -Where { param($r) $r.__stale -and $r.Włączony }; Show-HTToast "Zaznaczono starszych, włączonych obiektów: $n." 'info' } | Out-Null
+    Add-HTLabel -Parent $row -Hint -Text 'Wyłączenie obiektu Entra ID można cofnąć (Automatyzacja > Cofnij). Usuń dopiero po okresie obserwacji (Porządki > Nieaktywne urządzenia Entra ID).' | Out-Null
+    Add-HTRowAction -Module $m -Text 'Wyłącz starszy obiekt' -Icon 'E711' -Danger -Action {
+        param($m, $rows)
+        $keep = @($rows | Where-Object { -not $_.__stale })
+        $hybrid = @($rows | Where-Object { $_.__stale -and $_.__hybrid })
+        $targets = @($rows | Where-Object { $_.__stale -and -not $_.__hybrid -and $_.Włączony })
+        if ($keep.Count) { Write-Log -Message "Podwójne obiekty: pominięto najnowsze obiekty ($($keep.Count)): $(@($keep | ForEach-Object { $_.Komputer }) -join ', ')" -Type 'Info' }
+        if ($hybrid.Count) { Show-HTToast "Obiekty hybrydowe ($($hybrid.Count)) wyłącz w lokalnym AD - prawy przycisk «Wyłącz komputer w AD»." 'warn' }
+        if (-not $targets.Count) { Show-HTWarning 'Wśród zaznaczonych nie ma starszych, włączonych obiektów Entra ID do wyłączenia (najnowsze obiekty są pomijane).'; return }
+        Invoke-HTRowAction -Module $m -Name 'Wyłączenie starszego obiektu komputera' -Rows $targets -Danger -Confirm 'Wyłączyć starsze obiekty Entra ID zaznaczonych komputerów? Najnowsze obiekty zostają bez zmian; wyłączenie można cofnąć.' -Label { param($r) "$($r.Komputer) ($($r.Obiekt), logowanie: $($r.'Ostatnie logowanie'))" } -Action {
+            param($r)
+            Set-HTEntraDeviceEnabled -Id $r.Id -Enabled $false
+            Register-HTUndo -Operation 'Wyłączenie urządzenia Entra ID' -Object $r.Komputer -Kind 'EntraDevice' -Data @{ Id = $r.Id }
+            'Wyłączono'
+        } -Refresh { param($m) Invoke-HTModulePrimary $m }
+    }
+    Add-HTRowAction -Module $m -Text 'Wyłącz komputer w AD' -Icon 'E7E8' -Danger -Action {
+        param($m, $rows)
+        $targets = @($rows | Where-Object { $_.__stale -and $_.__hybrid })
+        if (-not $targets.Count) { Show-HTWarning 'Zaznacz starsze obiekty hybrydowe (kolumna «Obiekt»: Hybryda).'; return }
+        if (-not (Test-HTADAvailable)) { Show-HTWarning 'Brak modułu ActiveDirectory (RSAT) albo połączenia z domeną - wyłącz komputery w «Użytkownicy i komputery usługi Active Directory».'; return }
+        Invoke-HTRowAction -Module $m -Name 'Wyłączenie komputera w AD' -Rows $targets -Danger -Confirm 'Wyłączyć konta komputerów w lokalnym AD? Nowy obiekt Entra ID zostaje; po synchronizacji Entra Connect stary obiekt hybrydowy zostanie wyłączony.' -Label { param($r) $r.Komputer } -Action {
+            param($r)
+            Set-HTADAccountState -Identity "$($r.Komputer)`$" -State Disable
+            'Wyłączono w AD'
+        }
+    }
 }
 #endregion
 

@@ -1137,3 +1137,60 @@ Describe "Intune: profile i zasady (przypisania i wyniki)" {
         Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphBatch -Times 1 -Exactly -ParameterFilter { $Requests[0].Url -eq 'deviceManagement/deviceConfigurations/p1/deviceStatusOverview' }
     }
 }
+
+Describe "Intune: grupy urządzeń na fale migracji" {
+    It "reguła członkostwa z warunków (Windows, hybryda, group tag, prefiks, Intune) bez cudzysłowów z wartości" {
+        New-HTDeviceGroupRule -WindowsOnly -Join ServerAd | Should -Be '(device.deviceOSType -eq "Windows") and (device.deviceTrustType -eq "ServerAD")'
+        $rule = New-HTDeviceGroupRule -GroupTag 'Fala"1' -NamePrefix 'PC-' -IntuneManaged
+        $rule | Should -Be '(device.devicePhysicalIds -any (_ -eq "[OrderID]:Fala1")) and (device.displayName -startsWith "PC-") and (device.deviceManagementAppId -eq "0000000a-0000-0000-c000-000000000000")'
+        New-HTDeviceGroupRule -AutopilotOnly -Join AzureAd | Should -Be '(device.deviceTrustType -eq "AzureAD") and (device.devicePhysicalIds -any (_ -startsWith "[ZTDId]"))'
+        { New-HTDeviceGroupRule } | Should -Throw
+    }
+    It "podgląd członków: te same warunki na danych urządzeń Entra ID" {
+        $devices = @(
+            [PSCustomObject]@{ id = '1'; displayName = 'PC-001'; operatingSystem = 'Windows'; trustType = 'ServerAd'; isManaged = $true; accountEnabled = $true; physicalIds = @('[ZTDId]:abc', '[OrderID]:Fala1') }
+            [PSCustomObject]@{ id = '2'; displayName = 'pc-002'; operatingSystem = 'Windows'; trustType = 'ServerAd'; isManaged = $false; accountEnabled = $true; physicalIds = @() }
+            [PSCustomObject]@{ id = '3'; displayName = 'PC-003'; operatingSystem = 'Windows'; trustType = 'AzureAd'; isManaged = $true; accountEnabled = $false; physicalIds = @('[OrderID]:fala1') }
+            [PSCustomObject]@{ id = '4'; displayName = 'iPhone'; operatingSystem = 'iOS'; trustType = 'Workplace'; isManaged = $true; accountEnabled = $true; physicalIds = @() }
+        )
+        @(Get-HTDeviceGroupRulePreview -Devices $devices -Options @{ WindowsOnly = $true; Join = 'ServerAd' }).Count | Should -Be 2
+        $tag = @(Get-HTDeviceGroupRulePreview -Devices $devices -Options @{ GroupTag = 'Fala1' })
+        $tag.Count | Should -Be 2
+        $tag[0].'Group tag' | Should -Be 'Fala1'
+        $tag[0].Autopilot | Should -BeTrue
+        $tag[1].__flag | Should -Be 'muted'
+        @(Get-HTDeviceGroupRulePreview -Devices $devices -Options @{ AutopilotOnly = $true }).Count | Should -Be 1
+        @(Get-HTDeviceGroupRulePreview -Devices $devices -Options @{ NamePrefix = 'pc-'; IntuneManaged = $true; WindowsOnly = $true }).Count | Should -Be 2
+    }
+    It "nowa grupa: zabezpieczeń, dynamiczne członkostwo, przetwarzanie włączone" {
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest { [PSCustomObject]@{ id = 'g1' } }
+        New-HTDynamicDeviceGroup -Name 'Urządzenia - Fala 1' -Rule '(device.deviceOSType -eq "Windows")' | Out-Null
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -eq 'groups' -and $Method -eq 'POST' -and $Body.securityEnabled -and -not $Body.mailEnabled -and $Body.groupTypes -contains 'DynamicMembership' -and $Body.membershipRuleProcessingState -eq 'On' -and $Body.mailNickname -match '^urzdzeniafala1\d{4}$' }
+    }
+}
+
+Describe "Intune: podwójne obiekty komputerów po migracji" {
+    It "ta sama nazwa: hybryda (stary) + Entra ID (nowy) - nowszy zostaje, starszy do wyłączenia" {
+        $now = (Get-Date).ToUniversalTime()
+        $entra = @(
+            [PSCustomObject]@{ id = 'old'; deviceId = 'd-old'; displayName = 'PC-01'; trustType = 'ServerAd'; accountEnabled = $true; approximateLastSignInDateTime = $now.AddDays(-40).ToString('o') }
+            [PSCustomObject]@{ id = 'new'; deviceId = 'd-new'; displayName = 'pc-01'; trustType = 'AzureAd'; accountEnabled = $true; approximateLastSignInDateTime = $now.AddDays(-1).ToString('o') }
+            [PSCustomObject]@{ id = 'solo'; deviceId = 'd-solo'; displayName = 'PC-02'; trustType = 'ServerAd'; accountEnabled = $true; approximateLastSignInDateTime = $now.ToString('o') }
+            [PSCustomObject]@{ id = 'byod'; deviceId = 'd-byod'; displayName = 'PC-02'; trustType = 'Workplace'; accountEnabled = $true }
+            [PSCustomObject]@{ id = 'e1'; deviceId = 'e1'; displayName = 'PC-03'; trustType = 'AzureAd'; accountEnabled = $false; approximateLastSignInDateTime = $now.AddDays(-90).ToString('o') }
+            [PSCustomObject]@{ id = 'e2'; deviceId = 'e2'; displayName = 'PC-03'; trustType = 'AzureAd'; accountEnabled = $true; approximateLastSignInDateTime = $now.AddDays(-2).ToString('o') }
+        )
+        $intune = @([PSCustomObject]@{ id = 'm'; azureADDeviceId = 'D-NEW'; lastSyncDateTime = $now.ToString('o') })
+        $rows = @(Find-HTDuplicateDeviceObjects -Entra $entra -Intune $intune)
+        $rows.Count | Should -Be 4
+        $old = $rows | Where-Object Id -eq 'old'
+        $old.__stale | Should -BeTrue
+        $old.__hybrid | Should -BeTrue
+        $old.Zalecenie | Should -Match 'AD'
+        $new = $rows | Where-Object Id -eq 'new'
+        $new.__stale | Should -BeFalse
+        $new.Intune | Should -BeTrue
+        ($rows | Where-Object Id -eq 'e1').__flag | Should -Be 'muted'
+        ($rows | Where-Object Id -eq 'e2').Zalecenie | Should -Be 'najnowszy - zostaw'
+    }
+}
