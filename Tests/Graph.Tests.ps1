@@ -860,3 +860,63 @@ Describe "Logowanie do Microsoft Graph: sposób logowania i nieudane logowanie" 
         Should -Invoke -ModuleName ModulesConnection Set-HTConfigValue -Times 1 -Exactly -ParameterFilter { $Name -eq 'GraphScopes' -and @($Value) -contains 'Policy.Read.All' }
     }
 }
+
+Describe "Przegląd logowań: wnioski «Wymaga uwagi» i liczby" {
+    BeforeAll {
+        $script:Si = {
+            param([string]$Upn, [int]$Code = 0, [string]$Time = '2026-12-29T10:00:00Z', [string]$Country = 'PL', [string]$Client = 'Browser', [string]$Auth = 'multiFactorAuthentication', [string]$Risk = 'none', [string]$Ca = 'success', [string]$Ip = '10.0.0.1')
+            [PSCustomObject]@{
+                createdDateTime = $Time; userPrincipalName = $Upn; userDisplayName = ($Upn -split '@')[0]; appDisplayName = 'Office 365'; resourceDisplayName = 'Graph'; ipAddress = $Ip
+                location = [PSCustomObject]@{ city = 'X'; countryOrRegion = $Country }; status = [PSCustomObject]@{ errorCode = $Code; failureReason = '' }
+                authenticationRequirement = $Auth; conditionalAccessStatus = $Ca; clientAppUsed = $Client; riskLevelDuringSignIn = $Risk; riskState = 'none'
+                deviceDetail = [PSCustomObject]@{ operatingSystem = 'Windows'; browser = 'Edge'; displayName = '' }; __kind = 'Interactive'
+            }
+        }
+    }
+
+    It "atak na hasło, udane logowanie po serii nieudanych, kraje, starszy protokół, ryzyko, bez MFA, dostęp warunkowy" {
+        $items = @(
+            # atak: 12 nieudanych (50126) z rosyjskiego IP, potem udane - odgadnięte hasło
+            1..12 | ForEach-Object { & $script:Si 'ofiara@firma.pl' 50126 ("2026-12-29T08:{0:00}:00Z" -f $_) 'RU' 'Browser' 'singleFactorAuthentication' 'none' 'notApplied' '203.0.113.5' }
+            & $script:Si 'ofiara@firma.pl' 0 '2026-12-29T08:30:00Z' 'RU' 'Browser' 'singleFactorAuthentication' 'none' 'notApplied' '203.0.113.5'
+            & $script:Si 'jan@firma.pl' 0 '2026-12-28T10:00:00Z' 'PL'
+            & $script:Si 'jan@firma.pl' 0 '2026-12-29T10:00:00Z' 'US'
+            & $script:Si 'skaner@firma.pl' 0 '2026-12-29T07:00:00Z' 'PL' 'Authenticated SMTP' 'singleFactorAuthentication'
+            & $script:Si 'ryzyko@firma.pl' 0 '2026-12-29T09:00:00Z' 'PL' 'Browser' 'multiFactorAuthentication' 'high'
+            & $script:Si 'blok@firma.pl' 53003 '2026-12-29T09:30:00Z' 'PL' 'Browser' 'multiFactorAuthentication' 'none' 'failure'
+        )
+        $f = @(ConvertTo-HTSignInLogView -SignIns $items -View Findings)
+        $kinds = @($f | ForEach-Object { "$($_.Konto)|$($_.Problem)" })
+        $kinds | Should -Contain 'ofiara@firma.pl|Dużo nieudanych logowań'
+        $kinds | Should -Contain 'ofiara@firma.pl|Udane logowanie po serii nieudanych'
+        $kinds | Should -Contain 'jan@firma.pl|Udane logowania z kilku krajów'
+        $kinds | Should -Contain 'skaner@firma.pl|Starszy protokół (bez MFA)'
+        $kinds | Should -Contain 'ryzyko@firma.pl|Ryzykowne logowanie'
+        $kinds | Should -Contain 'blok@firma.pl|Zablokowane przez dostęp warunkowy'
+        $kinds | Should -Contain 'ofiara@firma.pl|Logowanie bez MFA'
+        $f[0].__flag | Should -Be 'crit'
+        $f[-1].__flag | Should -Be 'info'
+        ($f | Where-Object { $_.Problem -eq 'Udane logowanie po serii nieudanych' }).Szczegóły | Should -Match 'po 12 nieudanych próbach'
+        ($f | Where-Object { $_.Problem -eq 'Ryzykowne logowanie' }).__flag | Should -Be 'crit'
+        @($f | Where-Object { $_.Problem -eq 'Udane logowanie po serii nieudanych' -and $_.Konto -ne 'ofiara@firma.pl' }).Count | Should -Be 0
+
+        $s = Get-HTSignInStats -SignIns $items -Findings $f
+        $s.Total | Should -Be 18
+        $s.Failed | Should -Be 13
+        $s.FailedPercent | Should -Be 72
+        $s.Accounts | Should -Be 5
+        $s.NoMfaAccounts | Should -Be 2
+        $s.Legacy | Should -Be 1
+        $s.Risky | Should -Be 1
+        $s.CaBlocked | Should -Be 1
+        $s.AttentionAccounts | Should -Be 4
+        $s.Critical | Should -BeGreaterOrEqual 3
+    }
+
+    It "bez logowań - puste wnioski i zera" {
+        @(ConvertTo-HTSignInLogView -SignIns @() -View Findings).Count | Should -Be 0
+        $s = Get-HTSignInStats -SignIns @() -Findings @()
+        $s.Total | Should -Be 0
+        $s.FailedPercent | Should -Be 0
+    }
+}

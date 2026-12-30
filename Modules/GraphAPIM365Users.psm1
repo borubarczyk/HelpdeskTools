@@ -931,6 +931,18 @@ $script:SignInLogViews = [ordered]@{
     Errors    = 'Błędy logowania'
 }
 $script:SignInLogPeriods = [ordered]@{ '1' = 'Ostatni dzień (24 h)'; '7' = 'Ostatnie 7 dni'; '30' = 'Ostatnie 30 dni' }
+# Przegląd logowań (Bezpieczeństwo): najpierw «Wymaga uwagi», potem widoki logów
+$script:SignInOverviewViews = [ordered]@{
+    Findings  = 'Wymaga uwagi'
+    Accounts  = 'Konta (wiersz = konto)'
+    Entries   = 'Wpisy (wiersz = logowanie)'
+    Apps      = 'Aplikacje'
+    Countries = 'Kraje'
+    Errors    = 'Błędy logowania'
+}
+# Kody nieudanych logowań z hasłem albo MFA (seria przed udanym logowaniem - możliwe odgadnięte hasło)
+$script:SignInCredentialFailures = @(50126, 50053, 50055, 50056, 50034, 500121)
+function Get-HTSignInOverviewViews { return $script:SignInOverviewViews }
 function Get-HTSignInLogKinds { return $script:SignInLogKinds }
 function Get-HTSignInLogResults { return $script:SignInLogResults }
 function Get-HTSignInLogViews { return $script:SignInLogViews }
@@ -1032,7 +1044,7 @@ function Get-HTSignInLogErrorText {
 function ConvertTo-HTSignInLogView {
     param(
         [AllowEmptyCollection()][object[]]$SignIns = @(),
-        [ValidateSet('Entries', 'Accounts', 'Apps', 'Countries', 'Errors')][string]$View = 'Entries'
+        [ValidateSet('Entries', 'Accounts', 'Apps', 'Countries', 'Errors', 'Findings')][string]$View = 'Entries'
     )
     $items = @($SignIns | Where-Object { $_ })
     $isFail = { param($s) [int]$s.status.errorCode -ne 0 }
@@ -1137,6 +1149,125 @@ function ConvertTo-HTSignInLogView {
             }
             @($rows | Sort-Object -Property @{ Expression = 'Liczba'; Descending = $true })
         }
+        'Findings' { ConvertTo-HTSignInFindings -SignIns $items }
+    }
+}
+
+# Starszy protokół (IMAP, POP, SMTP AUTH, ActiveSync z hasłem…) - bez nowoczesnego uwierzytelniania, omija MFA
+function Test-HTLegacySignIn {
+    param([AllowNull()][object]$SignIn)
+    $client = [string]$SignIn.clientAppUsed
+    return [bool]($client -and $client -notin 'Browser', 'Mobile Apps and Desktop clients')
+}
+
+<#
+    «Wymaga uwagi» - wnioski z logowań (wiersz = problem konta) z zaleceniem: dużo nieudanych logowań (atak na hasło),
+    udane logowanie po serii nieudanych (możliwe odgadnięte hasło), odrzucone powiadomienia MFA, udane logowania z kilku
+    krajów, starsze protokoły, ryzykowne logowania, blokada Smart Lockout, logowania bez MFA, blokada przez dostęp
+    warunkowy. Kolejność: krytyczne, ostrzeżenia, informacje; w obrębie - liczba malejąco.
+#>
+function ConvertTo-HTSignInFindings {
+    param([AllowEmptyCollection()][object[]]$SignIns = @())
+    $rows = New-Object System.Collections.Generic.List[object]
+    $isFail = { param($s) [int]$s.status.errorCode -ne 0 }
+    $latest = { param($list) $t = @($list | ForEach-Object { Get-HTSignInTime $_.createdDateTime } | Sort-Object -Descending); if ($t.Count -and $t[0] -gt [datetime]::MinValue) { $t[0] } else { $null } }
+    $top = { param($values, [int]$N = 3) @($values | Where-Object { $_ } | Group-Object | Sort-Object -Property @{ Expression = 'Count'; Descending = $true }, @{ Expression = 'Name'; Descending = $false } | Select-Object -First $N | ForEach-Object { if ($_.Count -gt 1) { "$($_.Name) ($($_.Count))" } else { $_.Name } }) -join ', ' }
+    $add = {
+        param([string]$Problem, $List, [int]$Count, [string]$Details, $Last, [string]$Advice, [string]$Flag)
+        $rows.Add([PSCustomObject]@{
+                Problem   = $Problem
+                Konto     = [string]$List[0].userPrincipalName
+                Nazwa     = [string]$List[0].userDisplayName
+                Liczba    = $Count
+                Szczegóły = $Details
+                Ostatnio  = $Last
+                Zalecenie = $Advice
+                __flag    = $Flag
+            })
+    }
+    foreach ($g in @($SignIns | Where-Object { $_ } | Group-Object -Property { ([string]$_.userPrincipalName).ToLowerInvariant() })) {
+        $list = @($g.Group)
+        $failed = @($list | Where-Object { & $isFail $_ })
+        $ok = @($list | Where-Object { -not (& $isFail $_) })
+        if ($failed.Count -ge 10 -and $failed.Count -gt $ok.Count) {
+            & $add 'Dużo nieudanych logowań' $list $failed.Count "nieudane: $($failed.Count), udane: $($ok.Count); adresy IP: $(& $top @($failed | ForEach-Object { $_.ipAddress })); kraje: $(& $top @($failed | ForEach-Object { $_.location.countryOrRegion }))" (& $latest $failed) 'Możliwy atak na hasło (password spray, brute force). Sprawdź, czy konto ma MFA; zablokuj adresy IP (lokalizacje nazwane w dostępie warunkowym); po udanym logowaniu z nieznanego miejsca - reset hasła i unieważnienie sesji.' 'crit'
+        }
+        # Udane logowanie zaraz po serii (5+) nieudanych z hasłem albo MFA
+        $streak = 0
+        $hits = New-Object System.Collections.Generic.List[object]
+        foreach ($s in @($list | Sort-Object -Property @{ Expression = { Get-HTSignInTime $_.createdDateTime } })) {
+            if (& $isFail $s) { if ([int]$s.status.errorCode -in $script:SignInCredentialFailures) { $streak++ } }
+            else {
+                if ($streak -ge 5) { $hits.Add([PSCustomObject]@{ SignIn = $s; Streak = $streak }) }
+                $streak = 0
+            }
+        }
+        if ($hits.Count) {
+            $h = $hits[$hits.Count - 1]
+            $where = @($h.SignIn.ipAddress, $h.SignIn.location.city, $h.SignIn.location.countryOrRegion, $h.SignIn.appDisplayName) | Where-Object { $_ }
+            & $add 'Udane logowanie po serii nieudanych' $list $hits.Count "po $($h.Streak) nieudanych próbach - udane logowanie: $($where -join ', ')" (Get-HTSignInTime $h.SignIn.createdDateTime) 'Hasło mogło zostać odgadnięte. Potwierdź z użytkownikiem; jeśli to nie on - zablokuj logowanie i unieważnij sesje, zresetuj hasło, sprawdź metody MFA i reguły skrzynki (przekierowania).' 'crit'
+        }
+        $mfaDenied = @($failed | Where-Object { [int]$_.status.errorCode -eq 500121 })
+        if ($mfaDenied.Count -ge 3) {
+            & $add 'Odrzucone lub nieukończone MFA' $list $mfaDenied.Count "nieudanych potwierdzeń MFA: $($mfaDenied.Count); adresy IP: $(& $top @($mfaDenied | ForEach-Object { $_.ipAddress }))" (& $latest $mfaDenied) 'Ktoś zna hasło i wywołuje powiadomienia MFA (atak zmęczenia MFA) albo użytkownik ma problem z aplikacją. Zapytaj użytkownika; jeśli nie on - reset hasła i unieważnienie sesji.' 'warn'
+        }
+        $countries = @($ok | ForEach-Object { $_.location.countryOrRegion } | Where-Object { $_ } | Group-Object | Sort-Object Count -Descending)
+        if ($countries.Count -gt 1) {
+            & $add 'Udane logowania z kilku krajów' $list $countries.Count (($countries | ForEach-Object { "$($_.Name) ($($_.Count))" }) -join ', ') (& $latest $ok) 'Sprawdź, czy to podróż albo VPN. Jeśli nie - reset hasła, unieważnienie sesji i weryfikacja metod MFA; rozważ zasadę dostępu warunkowego z lokalizacjami.' 'warn'
+        }
+        $legacy = @($ok | Where-Object { Test-HTLegacySignIn $_ })
+        if ($legacy.Count) {
+            & $add 'Starszy protokół (bez MFA)' $list $legacy.Count "klienci: $(& $top @($legacy | ForEach-Object { $_.clientAppUsed }))" (& $latest $legacy) 'Starsze protokoły (IMAP, POP, SMTP AUTH, ActiveSync z hasłem) omijają MFA. Zablokuj je zasadą dostępu warunkowego; SMTP AUTH wyłącz w skrzynce, jeśli nie jest potrzebny (np. skaner, aplikacja).' 'warn'
+        }
+        $risky = @($list | Where-Object { "$($_.riskLevelDuringSignIn)" -in 'medium', 'high' -or "$($_.riskState)" -in 'atRisk', 'confirmedCompromised' })
+        if ($risky.Count) {
+            $high = @($risky | Where-Object { "$($_.riskLevelDuringSignIn)" -eq 'high' -or "$($_.riskState)" -eq 'confirmedCompromised' }).Count
+            & $add 'Ryzykowne logowanie' $list $risky.Count "wysokie: $high, średnie: $($risky.Count - $high); adresy IP: $(& $top @($risky | ForEach-Object { $_.ipAddress }))" (& $latest $risky) 'Bezpieczeństwo > Ryzykowni użytkownicy i Wykrycia ryzyka: sprawdź zdarzenia, potwierdź przejęcie konta albo odrzuć ryzyko.' $(if ($high) { 'crit' } else { 'warn' })
+        }
+        $locked = @($failed | Where-Object { [int]$_.status.errorCode -eq 50053 })
+        if ($locked.Count) {
+            & $add 'Blokada Smart Lockout' $list $locked.Count "adresy IP: $(& $top @($locked | ForEach-Object { $_.ipAddress }))" (& $latest $locked) 'Konto blokowane po wielu błędnych hasłach - zwykle atak z zewnątrz albo stare hasło zapisane na urządzeniu (telefon, drukarka, aplikacja pocztowa).' 'warn'
+        }
+        $noMfa = @($ok | Where-Object { "$($_.authenticationRequirement)" -eq 'singleFactorAuthentication' -and $_.__kind -ne 'NonInteractive' -and $_.isInteractive -ne $false })
+        if ($noMfa.Count) {
+            & $add 'Logowanie bez MFA' $list $noMfa.Count "udane logowania jednoskładnikowe: $($noMfa.Count); aplikacje: $(& $top @($noMfa | ForEach-Object { $_.appDisplayName }))" (& $latest $noMfa) 'Zarejestruj MFA i wymagaj go zasadą dostępu warunkowego (albo ustawieniami domyślnymi zabezpieczeń / MFA na koncie).' 'info'
+        }
+        $ca = @($failed | Where-Object { "$($_.conditionalAccessStatus)" -eq 'failure' })
+        if ($ca.Count) {
+            & $add 'Zablokowane przez dostęp warunkowy' $list $ca.Count "aplikacje: $(& $top @($ca | ForEach-Object { $_.appDisplayName }))" (& $latest $ca) 'Zasady zadziałały. Jeśli użytkownik zgłasza problem z logowaniem - Bezpieczeństwo > Dostęp warunkowy i Microsoft 365 > Diagnoza logowania.' 'info'
+        }
+    }
+    $order = @{ crit = 0; warn = 1; info = 2 }
+    return @($rows | Sort-Object -Property @{ Expression = { $order[[string]$_.__flag] } }, @{ Expression = 'Liczba'; Descending = $true }, @{ Expression = 'Konto'; Descending = $false })
+}
+
+<#
+    Liczby do kafelków przeglądu logowań: logowania, nieudane (i odsetek), konta, kraje udanych logowań, konta bez MFA,
+    starsze protokoły, ryzykowne, blokady dostępu warunkowego, konta wymagające uwagi (wnioski krytyczne i ostrzeżenia).
+#>
+function Get-HTSignInStats {
+    param([AllowEmptyCollection()][object[]]$SignIns = @(), [AllowEmptyCollection()][object[]]$Findings = @())
+    $items = @($SignIns | Where-Object { $_ })
+    $failed = @($items | Where-Object { [int]$_.status.errorCode -ne 0 })
+    $ok = @($items | Where-Object { [int]$_.status.errorCode -eq 0 })
+    $upns = { param($list) @($list | ForEach-Object { ([string]$_.userPrincipalName).ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique).Count }
+    $noMfa = @($ok | Where-Object { "$($_.authenticationRequirement)" -eq 'singleFactorAuthentication' -and $_.__kind -ne 'NonInteractive' -and $_.isInteractive -ne $false })
+    $legacy = @($items | Where-Object { Test-HTLegacySignIn $_ })
+    $risky = @($items | Where-Object { "$($_.riskLevelDuringSignIn)" -in 'medium', 'high' -or "$($_.riskState)" -in 'atRisk', 'confirmedCompromised' })
+    $attention = @($Findings | Where-Object { [string]$_.__flag -in 'crit', 'warn' })
+    return [ordered]@{
+        Total             = $items.Count
+        Failed            = $failed.Count
+        FailedPercent     = $(if ($items.Count) { [int][Math]::Round(100.0 * $failed.Count / $items.Count) } else { 0 })
+        Accounts          = & $upns $items
+        Countries         = @($ok | ForEach-Object { $_.location.countryOrRegion } | Where-Object { $_ } | Select-Object -Unique).Count
+        NoMfaAccounts     = & $upns $noMfa
+        Legacy            = $legacy.Count
+        LegacyAccounts    = & $upns $legacy
+        Risky             = $risky.Count
+        CaBlocked         = @($failed | Where-Object { "$($_.conditionalAccessStatus)" -eq 'failure' }).Count
+        AttentionAccounts = @($attention | ForEach-Object { ([string]$_.Konto).ToLowerInvariant() } | Select-Object -Unique).Count
+        Critical          = @($Findings | Where-Object { [string]$_.__flag -eq 'crit' }).Count
     }
 }
 #endregion

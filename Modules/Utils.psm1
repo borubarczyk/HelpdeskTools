@@ -734,7 +734,8 @@ function Write-HTCommandWarnings {
     (nieznana przeglądarka).
 #>
 function ConvertTo-HTPrivateBrowserCommand {
-    param([AllowEmptyString()][string]$OpenCommand, [Parameter(Mandatory)][string]$Url)
+    # -ProfileFolder: osobny, pusty profil (nowe wystąpienie przeglądarki) - okno prywatne nie współdzieli sesji z innymi
+    param([AllowEmptyString()][string]$OpenCommand, [Parameter(Mandatory)][string]$Url, [string]$ProfileFolder = '')
     $command = ([string]$OpenCommand).Trim()
     if (-not $command) { return $null }
     $path = if ($command.StartsWith('"')) { $command.Substring(1, [Math]::Max(0, $command.IndexOf('"', 1) - 1)) } else { ($command -split '\s+')[0] }
@@ -749,19 +750,29 @@ function ConvertTo-HTPrivateBrowserCommand {
     }
     if (-not $switch) { return $null }
     $name = switch -Regex ($exe) { '^msedge' { 'Microsoft Edge (InPrivate)' } '^chrome' { 'Google Chrome (incognito)' } '^firefox' { 'Firefox (okno prywatne)' } '^brave' { 'Brave (okno prywatne)' } default { "$exe (okno prywatne)" } }
-    return @{ FilePath = $path; Arguments = @($switch, $Url); Browser = $name }
+    $arguments = @($switch, $Url)
+    if ($ProfileFolder) {
+        $arguments = if ($exe -eq 'firefox.exe') { @('-no-remote', '-profile', $ProfileFolder, $switch, $Url) }
+        else { @("--user-data-dir=$ProfileFolder", '--no-first-run', '--no-default-browser-check', $switch, $Url) }
+    }
+    return @{ FilePath = $path; Arguments = $arguments; Browser = $name; ProfileFolder = $ProfileFolder }
 }
 
 # Okno prywatne domyślnej przeglądarki (rejestr Windows), a gdy jest nieznana - Microsoft Edge InPrivate; $null - brak
 function Get-HTPrivateBrowserCommand {
-    param([Parameter(Mandatory)][string]$Url)
+    param([Parameter(Mandatory)][string]$Url, [switch]$SeparateProfile)
     if (-not $IsWindows) { return $null }
+    $profileFolder = ''
+    if ($SeparateProfile) {
+        $profileFolder = Join-Path ([System.IO.Path]::GetTempPath()) ('HT-login-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $profileFolder | Out-Null
+    }
     $progId = ''
     try { $progId = [string](Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice' -ErrorAction Stop).ProgId } catch { $progId = '' }
     if ($progId) {
         try {
             $open = [string](Get-ItemProperty -LiteralPath "Registry::HKEY_CLASSES_ROOT\$progId\shell\open\command" -ErrorAction Stop).'(default)'
-            $cmd = ConvertTo-HTPrivateBrowserCommand -OpenCommand $open -Url $Url
+            $cmd = ConvertTo-HTPrivateBrowserCommand -OpenCommand $open -Url $Url -ProfileFolder $profileFolder
             if ($cmd -and (Test-Path -LiteralPath $cmd.FilePath)) { return $cmd }
         }
         catch { Write-Verbose "Przeglądarka domyślna ($progId): $_" }
@@ -769,7 +780,7 @@ function Get-HTPrivateBrowserCommand {
     foreach ($root in 'HKCU:', 'HKLM:') {
         try {
             $edge = [string](Get-ItemProperty -Path "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe" -ErrorAction Stop).'(default)'
-            if ($edge -and (Test-Path -LiteralPath $edge)) { return (ConvertTo-HTPrivateBrowserCommand -OpenCommand "`"$edge`"" -Url $Url) }
+            if ($edge -and (Test-Path -LiteralPath $edge)) { return (ConvertTo-HTPrivateBrowserCommand -OpenCommand "`"$edge`"" -Url $Url -ProfileFolder $profileFolder) }
         }
         catch { Write-Verbose "Microsoft Edge ($root): $_" }
     }
@@ -783,7 +794,7 @@ function Get-HTPrivateBrowserCommand {
 function Open-HTBrowserPage {
     param([Parameter(Mandatory)][string]$Url, [switch]$Private)
     if ($Private) {
-        $cmd = Get-HTPrivateBrowserCommand -Url $Url
+        $cmd = Get-HTPrivateBrowserCommand -Url $Url -SeparateProfile
         if ($cmd) {
             Start-Process -FilePath $cmd.FilePath -ArgumentList $cmd.Arguments
             return @{ Private = $true; Browser = $cmd.Browser; FilePath = $cmd.FilePath; Arguments = $cmd.Arguments }

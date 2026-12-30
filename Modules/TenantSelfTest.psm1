@@ -598,8 +598,10 @@ Register-HTSelfTest -Key 'graph.signinlog' -Name 'Logi logowań całej organizac
     $all = @($interactive + $nonInteractive)
     $accounts = @(ConvertTo-HTSignInLogView -SignIns $all -View Accounts)
     $errors = @(ConvertTo-HTSignInLogView -SignIns $all -View Errors)
+    $findings = @(ConvertTo-HTSignInLogView -SignIns $all -View Findings)
+    $stats = Get-HTSignInStats -SignIns $all -Findings $findings
     Assert-HTSelfTest (@($nonInteractive | Where-Object { $_.__kind -ne 'NonInteractive' }).Count -eq 0) 'Wpisy nieinteraktywne bez rodzaju'
-    return "Logowań z 24 h: interaktywnych $($interactive.Count) (do 200), nieinteraktywnych $($nonInteractive.Count) (do 100); kont: $($accounts.Count), kodów błędów: $($errors.Count)"
+    return "Logowań z 24 h: interaktywnych $($interactive.Count) (do 200), nieinteraktywnych $($nonInteractive.Count) (do 100); kont: $($accounts.Count), kodów błędów: $($errors.Count); przegląd: wymaga uwagi $($stats.AttentionAccounts) kont, bez MFA $($stats.NoMfaAccounts)"
 }
 
 Register-HTSelfTest -Key 'graph.health' -Name 'Kondycja usług Microsoft 365' -Service 'Graph' -Area 'Organizacja' -Test {
@@ -1624,6 +1626,7 @@ Register-HTSelfTest -Key 'graph.w.tasks' -Name 'Członkostwo tymczasowe: dodanie
 Register-HTSelfTestExemption -Modules @('int.primary', 'int.rename', 'int.actions', 'int.wipe', 'int.updates', 'int.remediation', 'int.duplicates') -Reason 'Działa na prawdziwym urządzeniu zarządzanym w Intune (zmiana nazwy, akcje zdalne, wycofanie, czyszczenie) - urządzenia nie da się utworzyć testowo.'
 Register-HTSelfTestExemption -Modules @('int.staleentra') -Reason 'Wyłącza albo usuwa prawdziwe urządzenia z Entra ID - urządzenia testowego nie da się zarejestrować bez komputera.'
 Register-HTSelfTestExemption -Modules @('int.autopilot') -Reason 'Import wymaga skrótu sprzętowego prawdziwego komputera; zmiany dotyczą zarejestrowanych urządzeń.'
+Register-HTSelfTestExemption -Modules @('sec.signins', 'sec.signinlog') -Reason 'Blokada logowania dotyczy kont z logowań (prawdziwi użytkownicy); blokadę i unieważnienie sesji sprawdza test zapisu konta testowego, odczyt i wnioski - test «Logi logowań».'
 Register-HTSelfTestExemption -Modules @('sec.risky') -Reason 'Wymaga konta oznaczonego przez Entra ID Protection jako ryzykowne - nie da się go wywołać testowo.'
 Register-HTSelfTestExemption -Modules @('sec.alerts', 'sec.incidents') -Reason 'Wymaga alertu albo incydentu Microsoft Defender; izolacja z alertu odcina prawdziwe urządzenie.'
 Register-HTSelfTestExemption -Modules @('sec.isolate') -Reason 'Izolacja odcina prawdziwe urządzenie od sieci (Microsoft Defender for Endpoint).'

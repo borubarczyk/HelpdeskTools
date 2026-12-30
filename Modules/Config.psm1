@@ -87,8 +87,9 @@ function Get-HTDefaultConfig {
         SharePointInBackground    = $true
         # Logowanie do Microsoft 365 i Exchange Online: Browser (przeglądarka) albo Wam (okno logowania Windows)
         LoginMethod               = "Browser"
-        # Logowanie kodem: strona w oknie prywatnym przeglądarki (bez automatycznego logowania kontem Windows - wybór konta)
-        LoginPrivateWindow        = $true
+        # Strona logowania kodem: App - okno programu (WebView2, pusty profil), Private - okno prywatne przeglądarki
+        # z osobnym profilem, Browser - zwykła karta (przeglądarka może zalogować automatycznie kontem Windows)
+        DeviceLoginWindow         = "App"
         # Własna aplikacja Entra ID do logowania Microsoft Graph w karcie przeglądarki (moduł Graph 2.34+ z aplikacją domyślną
         # loguje w przeglądarce tylko kodem); tenant aplikacji - dla aplikacji jednodostępnej
         GraphClientId             = ""
@@ -287,7 +288,7 @@ function Apply-HTConfig {
     $Global:SharePointInBackground = $(if ($null -eq $Config.SharePointInBackground) { $true } else { [bool]$Config.SharePointInBackground })
     $Global:DebugLogging = [bool]$Config.DebugLogging
     $Global:LoginMethod = if ("$($Config.LoginMethod)" -eq 'Wam') { 'Wam' } else { 'Browser' }
-    $Global:LoginPrivateWindow = $(if ($null -eq $Config.LoginPrivateWindow) { $true } else { [bool]$Config.LoginPrivateWindow })
+    $Global:DeviceLoginWindow = if ("$($Config.DeviceLoginWindow)" -in 'App', 'Private', 'Browser') { "$($Config.DeviceLoginWindow)" } elseif ($Config.LoginPrivateWindow -eq $false) { 'Browser' } else { 'App' }
     $Global:GraphClientId = ([string]$Config.GraphClientId).Trim()
     $Global:GraphClientTenantId = ([string]$Config.GraphClientTenantId).Trim()
 
