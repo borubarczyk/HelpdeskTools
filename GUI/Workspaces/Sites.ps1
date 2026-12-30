@@ -19,7 +19,21 @@ Add-HTPanelButton -Panel $panel -Text 'Szukaj…' -Icon 'E721' -ToolTip 'Wyszuka
     try { Set-HTTargetItems -Panel $p -Items @(Find-HTSPSites -Search $query) }
     finally { Set-HTBusy -Busy $false -Text 'Gotowe' }
 } | Out-Null
-Add-HTPanelHint -Panel $panel -Text 'Przeglądanie wymaga tylko połączenia z Microsoft 365. Zarządzanie uprawnieniami - «Połącz (PnP)».' | Out-Null
+Add-HTPanelHint -Panel $panel -Text 'Przeglądanie wymaga tylko połączenia z Microsoft 365. Uprawnienia, grupy, foldery i kosz - prawy przycisk na witrynie > «Połącz z SharePoint» (przestrzeń SharePoint, połączenie PnP).' | Out-Null
+
+function Connect-HTSiteToSharePoint {
+    # Ta sama witryna w przestrzeni SharePoint: połączenie PnP z jej adresem i wczytanie bibliotek i folderów
+    param([Parameter(Mandatory)]$Site)
+    if (-not $Site.Adres) { Show-HTWarning 'Witryna bez adresu.'; return }
+    if (Connect-Module -Name 'PnP.PowerShell' -SiteUrl $Site.Adres -NoPrompt) {
+        Clear-HTPanelItems -Service 'SharePoint'
+        Show-HTWorkspace -Key 'SharePoint'
+        Invoke-HTPanelLoad -Panel (Get-HTPanel 'spTree') -Quiet
+    }
+}
+Add-HTPanelMenuItem -Panel $panel -Text 'Połącz z SharePoint' -Icon 'E703' -Action { param($p, $site) Connect-HTSiteToSharePoint -Site $site } | Out-Null
+Add-HTPanelMenuItem -Panel $panel -Text 'Otwórz w przeglądarce' -Icon 'E8A7' -Action { param($p, $site) if ($site.Adres) { Start-Process $site.Adres } } | Out-Null
+Add-HTPanelMenuItem -Panel $panel -Text 'Kopiuj adres' -Icon 'E8C8' -Action { param($p, $site) Set-HTClipboard ([string]$site.Adres); Show-HTToast 'Skopiowano adres witryny.' 'ok' } | Out-Null
 
 function Get-HTSiteLabel { param($s) if ($s.Nazwa) { [string]$s.Nazwa } else { [string]$s.Adres } }
 
@@ -209,11 +223,7 @@ Register-HTModule -Workspace 'Sites' -Category 'Połączenie' -Key 'sites.connec
         param($m)
         $site = @(Get-HTTargets -Module $m -Single)[0]
         if (-not $site) { return }
-        if (Connect-Module -Name 'PnP.PowerShell' -SiteUrl $site.Adres -NoPrompt) {
-            Clear-HTPanelItems -Service 'SharePoint'
-            Show-HTWorkspace -Key 'SharePoint'
-            Invoke-HTPanelLoad -Panel (Get-HTPanel 'spTree') -Quiet
-        }
+        Connect-HTSiteToSharePoint -Site $site
     } | Out-Null
     Add-HTButton -Parent $row -Module $m -Text 'Otwórz w przeglądarce' -Icon 'E8A7' -OnClick {
         param($m)

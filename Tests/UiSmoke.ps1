@@ -307,6 +307,13 @@ try {
 }
 catch { $failures.Add("Okno logowania (WebView2): $($_.Exception.Message)") }
 
+# Lista witryn: menu prawego przycisku (Połącz z SharePoint, przeglądarka, adres)
+try {
+    $sitesMenu = (Get-HTPanel 'graphSites').pList.ContextMenu
+    if (-not $sitesMenu -or $sitesMenu.Items.Count -lt 3) { $failures.Add('Lista witryn: brak menu prawego przycisku («Połącz z SharePoint»).') }
+}
+catch { $failures.Add("Lista witryn: $($_.Exception.Message)") }
+
 # Lista użytkowników Microsoft 365: przełączniki nad listą (rodzaj konta i stan) działają razem
 try {
     $usersPanel = Get-HTPanel 'm365users'

@@ -255,7 +255,7 @@ function Import-HTTenantProfilesCsv {
 }
 
 function Export-HTTenantProfilesCsv {
-    # Zapis profili do CSV (separator ;, UTF-8 z BOM - poprawne polskie znaki w Excelu)
+    # Zapis profili do pliku: .xlsx (Excel) albo CSV (separator ;, UTF-8 z BOM - poprawne polskie znaki w Excelu)
     param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Profiles, [Parameter(Mandatory)][string]$Path)
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add((@($script:TenantCsvColumns.Values | ForEach-Object { $_[0] }) -join ';'))
@@ -266,5 +266,6 @@ function Export-HTTenantProfilesCsv {
             (@($p.Services | ForEach-Object { Get-HTTenantServiceName $_ }) -join ', '), $p.Notes)
         $lines.Add((@($values | ForEach-Object { & $quote $_ }) -join ';'))
     }
+    if ($Path -match '\.xlsx$' -and (Get-Command -Name Save-HTTableFile -ErrorAction Ignore)) { Save-HTTableFile -Path $Path -CsvText ($lines -join "`r`n") -SheetName 'Profile tenantów'; return }
     [System.IO.File]::WriteAllText($Path, ($lines -join "`r`n") + "`r`n", [System.Text.UTF8Encoding]::new($true))
 }

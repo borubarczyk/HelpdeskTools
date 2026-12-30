@@ -105,3 +105,32 @@ Describe "Zaproponuj funkcję: treść, formularz GitHub i e-mail" {
         $script:SentMail.Html | Should -Not -Match 'W załączniku'
     }
 }
+
+Describe "Aktualizacja: pliki używane przez działający program" {
+    It "plik zablokowany z inną treścią - odłożony jako .htupdate i podmieniony przy następnym uruchomieniu; identyczny - pominięty" {
+        $src = Join-Path $TestDrive 'nowa'
+        $dst = Join-Path $TestDrive 'program'
+        New-Item -ItemType Directory -Force -Path (Join-Path $src 'Resources/Icons'), (Join-Path $dst 'Resources/Icons'), (Join-Path $src 'Modules') | Out-Null
+        Set-Content -LiteralPath (Join-Path $src 'Resources/Icons/Tools.ico') -Value 'nowa ikona' -NoNewline
+        Set-Content -LiteralPath (Join-Path $src 'Resources/Icons/Inna.ico') -Value 'ta sama' -NoNewline
+        Set-Content -LiteralPath (Join-Path $src 'Modules/Nowy.psm1') -Value 'moduł' -NoNewline
+        Set-Content -LiteralPath (Join-Path $dst 'Resources/Icons/Tools.ico') -Value 'stara ikona' -NoNewline
+        Set-Content -LiteralPath (Join-Path $dst 'Resources/Icons/Inna.ico') -Value 'ta sama' -NoNewline
+        # Jak działający program: plik otwarty do odczytu (inni mogą czytać, nikt nie może zapisać)
+        $lock1 = [System.IO.File]::Open((Join-Path $dst 'Resources/Icons/Tools.ico'), 'Open', 'Read', 'Read')
+        $lock2 = [System.IO.File]::Open((Join-Path $dst 'Resources/Icons/Inna.ico'), 'Open', 'Read', 'Read')
+        try {
+            $pending = @(Copy-HTUpdateFiles -Source $src -Destination $dst)
+            $pending.Count | Should -Be 1
+            $pending[0] | Should -Match 'Tools\.ico$'
+            Test-Path -LiteralPath (Join-Path $dst 'Resources/Icons/Tools.ico.htupdate') | Should -BeTrue
+            Test-Path -LiteralPath (Join-Path $dst 'Resources/Icons/Inna.ico.htupdate') | Should -BeFalse
+            Get-Content -LiteralPath (Join-Path $dst 'Modules/Nowy.psm1') -Raw | Should -Be 'moduł'
+        }
+        finally { $lock1.Dispose(); $lock2.Dispose() }
+        $done = @(Complete-HTPendingUpdate -Directory $dst)
+        $done.Count | Should -Be 1
+        Get-Content -LiteralPath (Join-Path $dst 'Resources/Icons/Tools.ico') -Raw | Should -Be 'nowa ikona'
+        Test-Path -LiteralPath (Join-Path $dst 'Resources/Icons/Tools.ico.htupdate') | Should -BeFalse
+    }
+}

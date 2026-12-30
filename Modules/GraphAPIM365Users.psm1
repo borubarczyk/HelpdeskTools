@@ -1984,11 +1984,9 @@ function Get-HTBulkUserTemplate {
 }
 
 function Import-HTBulkUserCsv {
-    # Wiersze pliku CSV (separator ; albo , wykrywany z nagłówka, kodowanie UTF-8)
+    # Wiersze pliku CSV (separator ; albo , wykrywany z nagłówka, kodowanie UTF-8) albo Excel (.xlsx)
     param ([Parameter(Mandatory)][string]$Path)
-    $first = Get-Content -LiteralPath $Path -TotalCount 1 -Encoding utf8
-    $delimiter = if ($first -match ';') { ';' } else { ',' }
-    return @(Import-Csv -LiteralPath $Path -Delimiter $delimiter -Encoding utf8 | Where-Object { @($_.PSObject.Properties | Where-Object { "$($_.Value)".Trim() }).Count -gt 0 })
+    return @(Import-HTCsvFile -Path $Path)
 }
 
 function Test-HTBulkUserRow {

@@ -2005,20 +2005,36 @@ function Show-HTDataViewer {
             Set-HTClipboard ($lines -join "`r`n")
             Show-HTToast "Skopiowano wierszy: $($rows.Count)." 'ok'
         })
-    $export = New-HTButton -Text 'Eksport CSV' -Icon 'EDE1'
+    $export = New-HTButton -Text 'Eksport…' -Icon 'EDE1' -ToolTip 'Excel (.xlsx), CSV albo raport HTML - widoczne wiersze'
+    $w.Tag.DataTitle = $Title
     $export.add_Click({
             param($s, $e)
             $win = [System.Windows.Window]::GetWindow($s)
-            $rows = foreach ($drv in @($win.Tag.View)) {
-                $o = [ordered]@{}
-                foreach ($c in $win.Tag.Columns) { $v = Get-HTObjectValue $drv $c.Text; $o[$c.Text] = if ($null -eq $v) { '' } else { [string]$v } }
-                [PSCustomObject]$o
-            }
-            Save-ContentToFile -Data @($rows) -Format 'csv' -Title 'Eksport danych' -DefaultName $win.Tag.ExportName | Out-Null
+            try { Export-HTDataViewerRows -Window $win } catch { Show-HTError 'Nie zapisano pliku eksportu.' $_ }
         })
     [void]$w.FindName('dlgExtra').Children.Add($copy)
     [void]$w.FindName('dlgExtra').Children.Add($export)
     [void](Invoke-HTDialog $w)
+}
+
+function Export-HTDataViewerRows {
+    # Eksport okna z danymi (Show-HTDataViewer): Excel (domyślnie), CSV albo raport HTML - jak eksport wyników modułu
+    param([Parameter(Mandatory)]$Window)
+    $columns = @($Window.Tag.Columns | ForEach-Object { [string]$_.Text })
+    $rows = @(foreach ($drv in @($Window.Tag.View)) {
+            $o = [ordered]@{}
+            foreach ($c in $columns) { $v = Get-HTObjectValue $drv $c; $o[$c] = if ($null -eq $v -or $v -is [System.DBNull]) { '' } else { $v } }
+            $o['__flag'] = [string](Get-HTObjectValue $drv '__flag')
+            $o
+        })
+    if ($rows.Count -eq 0) { Show-HTMessage -Text 'Brak danych do eksportu.' -Title 'Eksport'; return }
+    $title = if ($Window.Tag.DataTitle) { [string]$Window.Tag.DataTitle } else { 'Dane' }
+    $path = Select-HTSaveFile -Title 'Eksport danych' -Filter 'Excel (*.xlsx)|*.xlsx|CSV - Excel (*.csv)|*.csv|Raport HTML (*.html)|*.html' -FileName ('{0}_{1:yyyy-MM-dd_HH-mm}' -f ([string]$Window.Tag.ExportName -replace '[^\w\-]+', '_'), (Get-Date)) -DefaultExt '.xlsx'
+    if (-not $path) { return }
+    $meta = [ordered]@{ 'Okno' = $title; 'Data' = (Get-Date).ToString('yyyy-MM-dd HH:mm'); 'Wiersze' = $rows.Count; 'Program' = "Helpdesk Tools $($Global:AppVersion)" }
+    $data = @{ Title = $title; Columns = $columns; Rows = $rows; Meta = $meta; MetaText = "$title • $($meta.Program) • $($meta.Data) • wierszy: $($rows.Count)" }
+    Save-HTResultFile -Data $data -Path $path
+    Write-Log -Message "Zapisano $($rows.Count) wierszy ($title) do pliku: $path" -Type 'Info&Notification'
 }
 #endregion
 
@@ -3670,6 +3686,42 @@ function Add-HTPanelHint {
     return $t
 }
 
+$script:PanelMenuEvents = @{
+    # Prawy przycisk na liście panelu: zapamiętanie obiektu pod kursorem (menu działa na nim, a nie na zaznaczeniu)
+    RightDown = {
+        param($s, $e)
+        $p = $null
+        if (-not $script:TargetPanels.TryGetValue($s, [ref]$p)) { return }
+        $dep = $e.OriginalSource
+        while ($dep -and $dep -isnot [System.Windows.Controls.ListBoxItem]) { $dep = [System.Windows.Media.VisualTreeHelper]::GetParent($dep) }
+        $p.MenuKey = if ($dep -and $dep.DataContext -is [System.Data.DataRowView]) { [string]$dep.DataContext.Row['Key'] } else { '' }
+    }
+}
+
+function Add-HTPanelMenuItem {
+    <#
+        Pozycja menu prawego przycisku na liście obiektów panelu (np. «Połącz z SharePoint» na witrynie):
+        -Action { param($Panel, $Item) } - obiekt wskazany prawym przyciskiem, a gdy kliknięto obok - pierwszy zaznaczony.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Panel, [Parameter(Mandatory)][string]$Text, [string]$Icon = '', [Parameter(Mandatory)][scriptblock]$Action)
+    $list = $Panel.pList
+    if (-not $list.ContextMenu) {
+        $list.ContextMenu = New-Object System.Windows.Controls.ContextMenu
+        $list.add_PreviewMouseRightButtonDown($script:PanelMenuEvents.RightDown)
+    }
+    $mi = New-HTMenuItem -Text $Text -Icon $Icon -Data @{ Panel = $Panel; Run = $Action } -Action {
+        param($m, $s)
+        $p = $s.Tag.Data.Panel
+        $item = $null
+        if ($p['MenuKey'] -and $p.Objects.ContainsKey([string]$p.MenuKey)) { $item = $p.Objects[[string]$p.MenuKey] }
+        if (-not $item) { $first = @($p.Table.Select('Sel = true') | Select-Object -First 1); if ($first.Count) { $item = $p.Objects[[string]$first[0]['Key']] } }
+        if (-not $item) { Show-HTToast 'Kliknij prawym przyciskiem na obiekcie z listy.' 'warn'; return }
+        & $s.Tag.Data.Run $p $item
+    }
+    [void]$list.ContextMenu.Items.Add($mi)
+    return $mi
+}
+
 function Set-HTTargetItems {
     # Wczytuje obiekty do listy (zachowuje zaznaczenia obiektów o tym samym kluczu)
     param([Parameter(Mandatory)][hashtable]$Panel, [AllowEmptyCollection()][object[]]$Items)
@@ -3831,13 +3883,13 @@ function Select-HTTargetsFromList {
     # Zaznacza obiekty wskazane listą (wklejoną lub z pliku): dopasowanie do tytułu, opisu i pól wyszukiwania
     param([Parameter(Mandatory)][hashtable]$Panel)
     if ($Panel.Table.Rows.Count -eq 0) { Show-HTWarning 'Najpierw wczytaj listę obiektów.'; return }
-    $text = Show-InputBox -Title 'Zaznacz z listy' -Prompt 'Wklej identyfikatory (UPN, e-mail, login lub nazwę) - jeden w linii, albo zostaw puste i wczytaj plik CSV/TXT.' -Multiline -AllowEmpty -Icon 'E8FD'
+    $text = Show-InputBox -Title 'Zaznacz z listy' -Prompt 'Wklej identyfikatory (UPN, e-mail, login lub nazwę) - jeden w linii, albo zostaw puste i wczytaj plik Excel, CSV albo TXT.' -Multiline -AllowEmpty -Icon 'E8FD'
     if ($null -eq $text) { return }
     $ids = @(Split-HTInputList -Text $text)
     if ($ids.Count -eq 0) {
         $dialog = New-Object Microsoft.Win32.OpenFileDialog
         $dialog.Title = 'Wczytaj identyfikatory'
-        $dialog.Filter = 'CSV lub TXT (*.csv;*.txt)|*.csv;*.txt|Wszystkie pliki (*.*)|*.*'
+        $dialog.Filter = 'Excel, CSV lub TXT (*.xlsx;*.csv;*.txt)|*.xlsx;*.csv;*.txt|Wszystkie pliki (*.*)|*.*'
         if ($dialog.ShowDialog() -ne $true) { return }
         $ids = @(Import-HTIdentityFile -Path $dialog.FileName)
     }
@@ -7975,7 +8027,7 @@ function Show-HTWindowsNotification {
         $n = $script:Notify
         if (-not $n.Icon) {
             $icon = New-Object System.Windows.Forms.NotifyIcon
-            $icon.Icon = if ($Global:AppIconPath -and (Test-Path -LiteralPath $Global:AppIconPath)) { New-Object System.Drawing.Icon($Global:AppIconPath) } else { [System.Drawing.SystemIcons]::Information }
+            $icon.Icon = if ($Global:AppIconPath -and (Test-Path -LiteralPath $Global:AppIconPath)) { New-Object System.Drawing.Icon((New-Object System.IO.MemoryStream (, [System.IO.File]::ReadAllBytes($Global:AppIconPath)))) } else { [System.Drawing.SystemIcons]::Information }
             $icon.Text = 'Helpdesk Tools'
             $icon.add_BalloonTipClicked({ try { $w = $script:UI.Window; if ($w) { if ($w.WindowState -eq 'Minimized') { $w.WindowState = 'Normal' }; [void]$w.Activate() } } catch { Write-Verbose $_ } })
             $icon.add_Click({ try { $w = $script:UI.Window; if ($w) { [void]$w.Activate() } } catch { Write-Verbose $_ } })

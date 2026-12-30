@@ -301,9 +301,9 @@ function Get-HTMailboxPermissionLabel {
 }
 
 function ConvertFrom-HTMailboxPermissionCsv {
-    # Plik CSV (kolumny: Uzytkownik / Email / User, Uprawnienia / Permissions, Automapowanie / AutoMapping) -> linie listy
+    # Plik CSV albo Excel (kolumny: Uzytkownik / Email / User, Uprawnienia / Permissions, Automapowanie / AutoMapping) -> linie listy
     param([Parameter(Mandatory)][string]$Path)
-    $rows = @(Import-Csv -LiteralPath $Path -Delimiter $(if ((Get-Content -LiteralPath $Path -TotalCount 1) -match ';') { ';' } else { ',' }))
+    $rows = @(Import-HTCsvFile -Path $Path)
     foreach ($r in $rows) {
         $get = { param([string[]]$Names) foreach ($n in $Names) { $p = $r.PSObject.Properties | Where-Object { $_.Name -ieq $n } | Select-Object -First 1; if ($p -and "$($p.Value)".Trim()) { return "$($p.Value)".Trim() } }; '' }
         $user = & $get @('Uzytkownik', 'Użytkownik', 'Email', 'E-mail', 'User', 'Adres', 'UPN')

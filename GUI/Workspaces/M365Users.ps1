@@ -1532,23 +1532,23 @@ Register-HTModule -Workspace 'Groups' -Category 'Zespoły Teams' -Key 'm365.team
 #endregion
 
 #region Masowe tworzenie kont z pliku CSV
-Register-HTModule -Workspace 'Organization' -Category 'Tworzenie' -Key 'm365.bulk' -Title 'Masowe tworzenie kont (CSV)' -Icon 'E8F4' -Service 'Graph' `
-    -Description 'Nowe konta z pliku CSV według szablonu: imię, nazwisko, login, stanowisko, dział, licencje, grupy, przełożony. Najpierw sprawdzenie pliku (podgląd błędów), potem utworzenie kont z losowymi hasłami.' -Build {
+Register-HTModule -Workspace 'Organization' -Category 'Tworzenie' -Key 'm365.bulk' -Title 'Masowe tworzenie kont (Excel / CSV)' -Icon 'E8F4' -Service 'Graph' `
+    -Description 'Nowe konta z pliku Excel albo CSV według szablonu: imię, nazwisko, login, stanowisko, dział, licencje, grupy, przełożony. Najpierw sprawdzenie pliku (podgląd błędów), potem utworzenie kont z losowymi hasłami.' -Build {
     param($m)
     $m.SecretColumns = @('Hasło')
     $row = Add-HTToolbarRow -Module $m
-    Add-HTButton -Parent $row -Module $m -Text 'Zapisz szablon CSV' -Icon 'E74E' -OnClick {
+    Add-HTButton -Parent $row -Module $m -Text 'Zapisz szablon…' -Icon 'E74E' -ToolTip 'Excel (.xlsx) albo CSV' -OnClick {
         param($m)
-        $path = Select-HTSaveFile -Title 'Szablon CSV' -Filter 'CSV (*.csv)|*.csv' -FileName 'Nowe_konta.csv' -DefaultExt '.csv'
+        $path = Select-HTSaveFile -Title 'Szablon nowych kont' -Filter 'Excel (*.xlsx)|*.xlsx|CSV - Excel (*.csv)|*.csv' -FileName 'Nowe_konta.xlsx' -DefaultExt '.xlsx'
         if (-not $path) { return }
-        [System.IO.File]::WriteAllText($path, (Get-HTBulkUserTemplate), (New-Object System.Text.UTF8Encoding($true)))
+        Save-HTTableFile -Path $path -CsvText (Get-HTBulkUserTemplate) -SheetName 'Nowe konta'
         Show-HTToast 'Zapisano szablon. Licencje: nazwa SKU (np. O365_BUSINESS_PREMIUM), kilka wartości po przecinku.' 'ok' 8
     } | Out-Null
     Add-HTButton -Parent $row -Module $m -Text 'Wczytaj i sprawdź plik…' -Icon 'E8E5' -Primary -OnClick {
         param($m)
-        $path = Select-HTOpenFile -Title 'Plik CSV z nowymi kontami' -Filter 'CSV (*.csv)|*.csv'
+        $path = Select-HTOpenFile -Title 'Plik Excel albo CSV z nowymi kontami' -Filter 'Excel lub CSV (*.xlsx;*.csv)|*.xlsx;*.csv|Excel (*.xlsx)|*.xlsx|CSV (*.csv)|*.csv'
         if (-not $path) { return }
-        Invoke-HTQuery -Module $m -Name 'Sprawdzenie pliku CSV' -ScriptBlock {
+        Invoke-HTQuery -Module $m -Name 'Sprawdzenie pliku' -ScriptBlock {
             $rows = @(Import-HTBulkUserCsv -Path $path)
             $domains = @(Get-HTM365Domains)
             $skus = @(Get-HTSubscribedSkus | ForEach-Object { $_.SkuPartNumber })
