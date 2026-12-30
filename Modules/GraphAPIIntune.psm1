@@ -1199,3 +1199,198 @@ function Find-HTDuplicateDeviceObjects {
     }
 }
 #endregion
+
+#region Migracja: gotowość szyfrowania (BitLocker) i LAPS
+<#
+    Przed ponowną instalacją komputera klucz odzyskiwania BitLocker musi być w Entra ID (u komputerów hybrydowych bywa tylko
+    w AD), a hasło administratora lokalnego - w Windows LAPS w Entra ID. Lista bez wartości kluczy i haseł - tylko daty kopii.
+#>
+function Get-HTEncryptionReadinessData {
+    $intune = @(Invoke-HTGraphRequest -Uri 'deviceManagement/managedDevices?$select=id,deviceName,azureADDeviceId,isEncrypted,userPrincipalName,lastSyncDateTime,operatingSystem,osVersion' -All | Where-Object { "$($_.operatingSystem)" -match '^Windows' })
+    $entra = @(Invoke-HTGraphRequest -Uri 'devices?$select=id,deviceId,displayName,operatingSystem,trustType,accountEnabled,approximateLastSignInDateTime&$top=999' -All | Where-Object { "$($_.operatingSystem)" -match '^Windows' -and "$($_.trustType)" -in 'ServerAd', 'AzureAd' })
+    $keys = @(); $keysError = ''
+    try { $keys = @(Invoke-HTGraphRequest -Uri 'informationProtection/bitlocker/recoveryKeys?$select=id,createdDateTime,deviceId,volumeType' -Headers $script:AuditHeaders -All) }
+    catch { $keysError = $_.Exception.Message; Write-Log -Message "Klucze BitLocker: $keysError" -Type 'Warn' }
+    $laps = @(); $lapsError = ''
+    try { $laps = @(Invoke-HTGraphRequest -Uri 'directory/deviceLocalCredentials?$select=id,deviceName,lastBackupDateTime,refreshDateTime' -Headers $script:AuditHeaders -All) }
+    catch { $lapsError = $_.Exception.Message; Write-Log -Message "Windows LAPS: $lapsError" -Type 'Warn' }
+    return [PSCustomObject]@{ Intune = $intune; Entra = $entra; Keys = $keys; Laps = $laps; KeysError = $keysError; LapsError = $lapsError }
+}
+
+function ConvertTo-HTEncryptionReadinessRows {
+    # Wiersz na komputer Windows (Entra ID: hybryda / Entra ID): szyfrowanie wg Intune, klucze BitLocker w Entra ID, kopia LAPS
+    param([AllowEmptyCollection()][object[]]$Intune = @(), [AllowEmptyCollection()][object[]]$Entra = @(), [AllowEmptyCollection()][object[]]$Keys = @(),
+        [AllowEmptyCollection()][object[]]$Laps = @(), [string]$KeysError = '', [string]$LapsError = '', [int]$LapsMaxDays = 30)
+    $byDevice = @{}
+    foreach ($m in $Intune) { if ($m.azureADDeviceId) { $byDevice[([string]$m.azureADDeviceId).ToLowerInvariant()] = $m } }
+    $keyMap = @{}
+    foreach ($k in $Keys) {
+        $id = ([string]$k.deviceId).ToLowerInvariant()
+        if (-not $keyMap.ContainsKey($id)) { $keyMap[$id] = New-Object System.Collections.Generic.List[object] }
+        $keyMap[$id].Add($k)
+    }
+    $lapsMap = @{}
+    foreach ($l in $Laps) { $lapsMap[([string]$l.id).ToLowerInvariant()] = $l }
+    foreach ($e in $Entra) {
+        $id = ([string]$e.deviceId).ToLowerInvariant()
+        $m = $byDevice[$id]
+        $deviceKeys = if ($keyMap.ContainsKey($id)) { $keyMap[$id].ToArray() } else { @() }
+        $osKeys = @($deviceKeys | Where-Object { "$($_.volumeType)" -in 'operatingSystemVolume', '1', '' })
+        $lastKey = @($deviceKeys | Sort-Object { [string]$_.createdDateTime } -Descending | Select-Object -First 1)
+        $l = $lapsMap[$id]
+        $lapsAge = if ($l) { Get-HTDaysSince $l.lastBackupDateTime } else { $null }
+        $problems = New-Object System.Collections.Generic.List[string]
+        if ($m -and -not $m.isEncrypted) { $problems.Add('niezaszyfrowany (Intune)') }
+        if (-not $KeysError -and -not $osKeys.Count) { $problems.Add($(if ("$($e.trustType)" -eq 'ServerAd') { 'brak klucza BitLocker w Entra ID (sprawdź AD)' } else { 'brak klucza BitLocker w Entra ID' })) }
+        if (-not $LapsError -and -not $l) { $problems.Add('brak kopii LAPS w Entra ID') }
+        elseif ($null -ne $lapsAge -and $lapsAge -gt $LapsMaxDays) { $problems.Add("kopia LAPS starsza niż $LapsMaxDays dni") }
+        [PSCustomObject]@{
+            Komputer                  = [string]$e.displayName
+            Dołączenie                = $(if ("$($e.trustType)" -eq 'ServerAd') { 'Hybryda (AD + Entra)' } else { 'Entra ID' })
+            Intune                    = [bool]$m
+            'Zaszyfrowany (Intune)'   = $(if ($m) { [bool]$m.isEncrypted } else { $null })
+            'Klucze BitLocker (Entra)' = $(if ($KeysError) { 'brak dostępu' } else { [string]$deviceKeys.Count })
+            'Ostatni klucz'           = $(if ($lastKey) { $lastKey[0].createdDateTime } else { $null })
+            'Kopia LAPS'              = $(if ($LapsError) { 'brak dostępu' } elseif ($l) { $l.lastBackupDateTime } else { $null })
+            'Dni od kopii LAPS'       = $lapsAge
+            Użytkownik                = $(if ($m) { [string]$m.userPrincipalName } else { '' })
+            Gotowość                  = $(if ($problems.Count) { $problems -join '; ' } else { 'gotowy' })
+            __deviceId                = [string]$e.deviceId
+            __intuneId                = $(if ($m) { [string]$m.id } else { '' })
+            __ready                   = ($problems.Count -eq 0)
+            __flag                    = $(if (-not $e.accountEnabled) { 'muted' } elseif (@($problems | Where-Object { $_ -like 'brak klucza*' -or $_ -like 'niezaszyfrowany*' }).Count) { 'crit' } elseif ($problems.Count) { 'warn' } else { 'ok' })
+        }
+    }
+}
+#endregion
+
+#region Migracja: rejestracja (ograniczenia, limit, Enrollment Status Page)
+function ConvertTo-HTEnrollmentConfigRow {
+    # Wiersz konfiguracji rejestracji: rodzaj, priorytet, przypisania, najważniejsze ustawienia, aplikacje blokujące ESP
+    param([Parameter(Mandatory)]$Config, [hashtable]$GroupNames = @{}, [hashtable]$AppNames = @{})
+    $type = ([string]$Config.'@odata.type') -replace '^#microsoft\.graph\.', ''
+    $yes = { param($v) if ($v) { 'tak' } else { 'nie' } }
+    $kind = 'Inne'; $settings = ''; $apps = ''; $flag = ''
+    switch -Wildcard ($type) {
+        'windows10EnrollmentCompletionPageConfiguration' {
+            $kind = 'Strona stanu rejestracji (ESP)'
+            $ids = @($Config.selectedMobileAppIds | Where-Object { $_ })
+            $apps = (@($ids | ForEach-Object { if ($AppNames.ContainsKey([string]$_)) { $AppNames[[string]$_] } else { [string]$_ } }) -join ', ')
+            $settings = "Pokazuj postęp: $(& $yes $Config.showInstallationProgress); limit czasu: $($Config.installProgressTimeoutInMinutes) min; blokuj do zakończenia: $(if ($ids.Count) { "wybrane aplikacje ($($ids.Count))" } elseif ($Config.showInstallationProgress) { 'wszystkie aplikacje' } else { '-' }); użycie mimo błędu: $(& $yes $Config.allowDeviceUseOnInstallFailure); reset po błędzie: $(& $yes $Config.allowDeviceResetOnInstallFailure); zbieranie logów: $(& $yes $Config.allowLogCollectionOnInstallFailure); tylko Autopilot: $(& $yes $Config.trackInstallProgressForAutopilotOnly)"
+            if ($Config.showInstallationProgress -and [int]$Config.installProgressTimeoutInMinutes -lt 60) { $flag = 'warn' }
+        }
+        'deviceEnrollmentPlatformRestriction*' {
+            $kind = 'Ograniczenia platform'
+            $parts = New-Object System.Collections.Generic.List[string]
+            if ($Config.platformType) {
+                $r = $Config.platformRestriction
+                $parts.Add("$($Config.platformType): $(if ($r.platformBlocked) { 'zablokowane' } else { 'dozwolone' }); prywatne: $(if ($r.personalDeviceEnrollmentBlocked) { 'zablokowane' } else { 'dozwolone' })$(if ($r.osMinimumVersion) { "; min. $($r.osMinimumVersion)" })")
+            }
+            foreach ($p in @(@('windows', 'Windows'), @('ios', 'iOS'), @('android', 'Android'), @('androidForWork', 'Android Enterprise'), @('macOS', 'macOS'))) {
+                $r = $Config."$($p[0])Restriction"
+                if ($r) { $parts.Add("$($p[1]): $(if ($r.platformBlocked) { 'zablokowane' } else { 'dozwolone' }), prywatne $(if ($r.personalDeviceEnrollmentBlocked) { 'zablokowane' } else { 'dozwolone' })") }
+            }
+            $settings = $parts -join '; '
+        }
+        'deviceEnrollmentLimitConfiguration' { $kind = 'Limit urządzeń na użytkownika'; $settings = "Limit: $($Config.limit)" }
+        'deviceEnrollmentWindowsHelloForBusinessConfiguration' { $kind = 'Windows Hello for Business'; $settings = "Stan: $($Config.state); PIN min. $($Config.pinMinimumLength); TPM: $($Config.securityDeviceRequired)" }
+        'deviceComanagementAuthorityConfiguration' { $kind = 'Współzarządzanie (ConfigMgr)'; $settings = "Instalacja agenta ConfigMgr: $(& $yes $Config.installConfigurationManagerAgent); argumenty: $($Config.configurationManagerAgentCommandLineArgument)" }
+        'windowsRestoreDeviceEnrollmentConfiguration' { $kind = 'Przywracanie Windows' }
+        default { $kind = $type }
+    }
+    $assigned = @($Config.assignments | ForEach-Object {
+            $t = $_.target
+            if ("$($t.'@odata.type')" -like '*allDevices*') { 'Wszystkie urządzenia' }
+            elseif ("$($t.'@odata.type')" -like '*allLicensedUsers*') { 'Wszyscy użytkownicy' }
+            elseif ($t.groupId) { if ($GroupNames.ContainsKey([string]$t.groupId)) { $GroupNames[[string]$t.groupId] } else { [string]$t.groupId } }
+        } | Where-Object { $_ })
+    $isDefault = [int]$Config.priority -eq 0 -and "$($Config.id)" -match '_Default'
+    [PSCustomObject]@{
+        Rodzaj                 = $kind
+        Nazwa                  = [string]$Config.displayName
+        Priorytet              = $(if ($isDefault) { 'domyślna' } else { [string]$Config.priority })
+        Przypisano             = $(if ($isDefault) { 'Wszyscy (domyślna)' } else { $assigned -join ', ' })
+        Ustawienia             = $settings
+        'Aplikacje blokujące'  = $apps
+        Zmieniono              = $Config.lastModifiedDateTime
+        Id                     = [string]$Config.id
+        __flag                 = $(if ($flag) { $flag } elseif (-not $isDefault -and -not $assigned.Count) { 'muted' } else { '' })
+    }
+}
+
+function Get-HTEnrollmentConfigurations {
+    # Konfiguracje rejestracji urządzeń (beta - pełny zestaw rodzajów; DeviceManagementServiceConfig.Read.All) z nazwami grup i aplikacji ESP
+    $configs = @(Invoke-HTGraphRequest -Uri 'deviceManagement/deviceEnrollmentConfigurations?$expand=assignments' -Beta -All)
+    $groupIds = @($configs | ForEach-Object { foreach ($a in @($_.assignments)) { [string]$a.target.groupId } } | Where-Object { $_ } | Select-Object -Unique)
+    $groups = if ($groupIds.Count -and (Get-Command -Name Resolve-HTDirectoryObjectNames -ErrorAction Ignore)) { Resolve-HTDirectoryObjectNames -Ids $groupIds } else { @{} }
+    $appIds = @($configs | ForEach-Object { @($_.selectedMobileAppIds) } | Where-Object { $_ } | Select-Object -Unique)
+    $apps = @{}
+    if ($appIds.Count) {
+        $res = Invoke-HTGraphBatch -Requests @($appIds | ForEach-Object { @{ Id = [string]$_; Url = "deviceAppManagement/mobileApps/$_`?`$select=id,displayName" } })
+        foreach ($k in $res.Keys) { if ($res[$k].Status -lt 300 -and $res[$k].Body.displayName) { $apps[$k] = [string]$res[$k].Body.displayName } }
+    }
+    foreach ($c in $configs) { ConvertTo-HTEnrollmentConfigRow -Config $c -GroupNames $groups -AppNames $apps }
+}
+#endregion
+
+#region Migracja: akcje na fali urządzeń
+# Urządzenia Intune członków grupy (urządzenia w grupie i urządzenia użytkowników w grupie - po azureADDeviceId i UPN)
+function Get-HTGroupIntuneDevices {
+    param([Parameter(Mandatory)][string]$GroupId, [switch]$IncludeUserDevices)
+    $members = @(Invoke-HTGraphRequest -Uri "groups/$GroupId/transitiveMembers?`$select=id,deviceId,displayName,userPrincipalName&`$top=999" -All)
+    $deviceIds = New-Object 'System.Collections.Generic.HashSet[string]'
+    $upns = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($o in $members) {
+        $type = [string]$o.'@odata.type'
+        if ($type -like '*device' -and $o.deviceId) { [void]$deviceIds.Add(([string]$o.deviceId).ToLowerInvariant()) }
+        elseif ($IncludeUserDevices -and $type -like '*user' -and $o.userPrincipalName) { [void]$upns.Add(([string]$o.userPrincipalName).ToLowerInvariant()) }
+    }
+    $all = @(Get-HTIntuneDevices)
+    return @($all | Where-Object { ($_.AzureADDeviceId -and $deviceIds.Contains(([string]$_.AzureADDeviceId).ToLowerInvariant())) -or ($_.UserPrincipalName -and $upns.Contains(([string]$_.UserPrincipalName).ToLowerInvariant())) })
+}
+
+# Wiersz urządzenia fali (z obiektu Get-HTIntuneDevices)
+function ConvertTo-HTWaveDeviceRow {
+    param([Parameter(Mandatory)]$Device)
+    $sync = Get-HTDaysSince $Device.LastSync
+    [PSCustomObject]@{
+        Komputer                  = [string]$Device.DeviceName
+        Użytkownik                = [string]$Device.UserPrincipalName
+        System                    = "$($Device.OperatingSystem) $($Device.OsVersion)".Trim()
+        Zgodność                  = [string]$Device.ComplianceState
+        'Ostatnia synchronizacja' = $Device.LastSync
+        'Numer seryjny'           = [string]$Device.SerialNumber
+        Model                     = [string]$Device.Model
+        Własność                  = [string]$Device.Ownership
+        __intuneId                = [string]$Device.Id
+        __windows                 = "$($Device.OperatingSystem)" -match '^Windows'
+        __flag                    = $(if ($null -ne $sync -and $sync -gt 30) { 'muted' } elseif ("$($Device.ComplianceState)" -eq 'noncompliant') { 'warn' } else { '' })
+    }
+}
+
+# Akcje fali: synchronizacja, restart, Autopilot Reset, Fresh Start, pełne czyszczenie (wipe)
+$script:WaveActions = [ordered]@{
+    Sync           = @{ Text = 'Synchronizacja'; Danger = $false }
+    Restart        = @{ Text = 'Ponowne uruchomienie'; Danger = $false }
+    AutopilotReset = @{ Text = 'Autopilot Reset'; Danger = $true; Confirm = 'AUTOPILOT RESET' }
+    FreshStart     = @{ Text = 'Fresh Start (bez danych użytkownika)'; Danger = $true; Confirm = 'FRESH START' }
+    FreshStartKeep = @{ Text = 'Fresh Start (zachowaj dane użytkownika)'; Danger = $true; Confirm = 'FRESH START' }
+    Wipe           = @{ Text = 'Pełne czyszczenie (wipe)'; Danger = $true; Confirm = 'WYCZYŚĆ' }
+}
+function Get-HTWaveActions { return $script:WaveActions }
+
+function Invoke-HTWaveDeviceAction {
+    # Autopilot Reset = wipe z zachowaniem rejestracji (keepEnrollmentData), Fresh Start = cleanWindowsDevice (beta)
+    param([Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)][ValidateSet('Sync', 'Restart', 'AutopilotReset', 'FreshStart', 'FreshStartKeep', 'Wipe')][string]$Action)
+    $base = "deviceManagement/managedDevices/$Id"
+    switch ($Action) {
+        'Sync' { Invoke-HTGraphRequest -Uri "$base/syncDevice" -Method POST | Out-Null }
+        'Restart' { Invoke-HTGraphRequest -Uri "$base/rebootNow" -Method POST | Out-Null }
+        'AutopilotReset' { Invoke-HTGraphRequest -Uri "$base/wipe" -Method POST -Body @{ keepEnrollmentData = $true; keepUserData = $false } | Out-Null }
+        'FreshStart' { Invoke-HTGraphRequest -Uri "$base/cleanWindowsDevice" -Method POST -Body @{ keepUserData = $false } -Beta | Out-Null }
+        'FreshStartKeep' { Invoke-HTGraphRequest -Uri "$base/cleanWindowsDevice" -Method POST -Body @{ keepUserData = $true } -Beta | Out-Null }
+        'Wipe' { Invoke-HTGraphRequest -Uri "$base/wipe" -Method POST -Body @{ keepEnrollmentData = $false; keepUserData = $false } | Out-Null }
+    }
+    return "Wysłano: $($script:WaveActions[$Action].Text)"
+}
+#endregion
