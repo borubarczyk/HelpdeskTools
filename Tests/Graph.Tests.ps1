@@ -920,3 +920,373 @@ Describe "Przegląd logowań: wnioski «Wymaga uwagi» i liczby" {
         $s.FailedPercent | Should -Be 0
     }
 }
+
+Describe "Intune: analiza zasad grupy (raporty GPO)" {
+    BeforeAll {
+        $script:Reports = @(
+            [PSCustomObject]@{ id = 'r1'; displayName = 'Mapowanie dysków'; groupPolicyObjectId = '{AAAAAAAA-1111-2222-3333-444444444444}'; ouDistinguishedName = 'OU=Komputery,DC=firma,DC=local'; totalSettingsCount = 12; supportedSettingsPercent = 75; migrationReadiness = 'partial'; targetedInActiveDirectory = $true }
+            [PSCustomObject]@{ id = 'r2'; displayName = 'Stara zasada'; groupPolicyObjectId = 'bbbbbbbb-1111-2222-3333-444444444444'; totalSettingsCount = 3; supportedSettingsPercent = 100; migrationReadiness = 'complete'; targetedInActiveDirectory = $false }
+            [PSCustomObject]@{ id = 'r3'; displayName = 'Spoza listy'; groupPolicyObjectId = 'cccccccc-1111-2222-3333-444444444444' }
+        )
+    }
+
+    It "lista GPO z pliku: kolumny po polsku albo z Get-GPO, Id z {} i bez, Aktywna Tak/Nie, wiersze bez Id pominięte" {
+        $csv = Join-Path $TestDrive 'lista.csv'
+        Set-Content -LiteralPath $csv -Encoding utf8 -Value @('Nazwa;Aktywna;Id', 'Mapowanie dysków;Tak;aaaaaaaa-1111-2222-3333-444444444444', 'Stara zasada;False;{BBBBBBBB-1111-2222-3333-444444444444}', 'Zła;Nie;brak-id')
+        $list = Import-HTGpoList -Path $csv
+        $list.Count | Should -Be 2
+        $list.Inactive | Should -Be 1
+        $list.Invalid.Count | Should -Be 1
+        $list.Map['bbbbbbbb-1111-2222-3333-444444444444'].Active | Should -BeFalse
+        $en = Join-Path $TestDrive 'gpo.csv'
+        Set-Content -LiteralPath $en -Encoding utf8 -Value @('DisplayName,Id,GpoStatus', 'A,{AAAAAAAA-1111-2222-3333-444444444444},AllSettingsDisabled', 'B,bbbbbbbb-1111-2222-3333-444444444444,UserSettingsDisabled')
+        $l2 = Import-HTGpoList -Path $en
+        $l2.Map['aaaaaaaa-1111-2222-3333-444444444444'].Active | Should -BeFalse
+        $l2.Map['bbbbbbbb-1111-2222-3333-444444444444'].Active | Should -BeTrue
+        $bad = Join-Path $TestDrive 'bad.csv'
+        Set-Content -LiteralPath $bad -Encoding utf8 -Value @('Nazwa;Id', 'X;aaaaaaaa-1111-2222-3333-444444444444')
+        { Import-HTGpoList -Path $bad } | Should -Throw '*Aktywna*'
+    }
+
+    It "dopasowanie raportów do listy: nieaktywna - do usunięcia, spoza listy - wyszarzona, bez listy - bez stanu" {
+        $csv = Join-Path $TestDrive 'lista2.csv'
+        Set-Content -LiteralPath $csv -Encoding utf8 -Value @('Nazwa;Aktywna;Id', 'Mapowanie dysków;Tak;{aaaaaaaa-1111-2222-3333-444444444444}', 'Stara zasada;Nie;BBBBBBBB-1111-2222-3333-444444444444')
+        $rows = @(ConvertTo-HTGpoAnalyticsRows -Reports $script:Reports -GpoList (Import-HTGpoList -Path $csv))
+        $rows[0].'Id GPO' | Should -Be 'aaaaaaaa-1111-2222-3333-444444444444'
+        $rows[0].'Stan wg listy' | Should -Be 'GPO aktywna'
+        $rows[0].__inactive | Should -BeFalse
+        $rows[1].'Stan wg listy' | Should -Be 'GPO nieaktywna - do usunięcia'
+        $rows[1].__inactive | Should -BeTrue
+        $rows[1].__flag | Should -Be 'warn'
+        $rows[2].'Stan wg listy' | Should -Be 'Brak na liście GPO'
+        $rows[2].__flag | Should -Be 'muted'
+        $plain = @(ConvertTo-HTGpoAnalyticsRows -Reports $script:Reports)
+        $plain[1].'Stan wg listy' | Should -Be ''
+        $plain[1].__inactive | Should -BeFalse
+    }
+
+    It "pobieranie ze stronicowaniem (beta) i usuwanie: 429 - ponowienie, 404 - już usunięty, 403 - komunikat o uprawnieniach" {
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest { $script:Reports } -ParameterFilter { $Method -ne 'DELETE' }
+        @(Get-HTGpoAnalyticsReports).Count | Should -Be 3
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -eq 'deviceManagement/groupPolicyMigrationReports' -and $Beta -and $All }
+
+        $script:calls = 0
+        Mock -ModuleName GraphAPIIntune Start-Sleep { }
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest { $script:calls++; if ($script:calls -lt 3) { throw 'Response status code does not indicate success: 429 (Too Many Requests).' } } -ParameterFilter { $Method -eq 'DELETE' }
+        Remove-HTGpoAnalyticsReport -Id 'r2' | Should -Be 'Usunięto'
+        $script:calls | Should -Be 3
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -ParameterFilter { $Method -eq 'DELETE' -and $Beta -and $Uri -eq 'deviceManagement/groupPolicyMigrationReports/r2' }
+
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest { throw 'Response status code does not indicate success: NotFound (Not Found).' } -ParameterFilter { $Method -eq 'DELETE' }
+        Remove-HTGpoAnalyticsReport -Id 'r9' | Should -Be 'Już usunięty'
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest { throw 'Response status code does not indicate success: Forbidden (Forbidden).' } -ParameterFilter { $Method -eq 'DELETE' }
+        { Remove-HTGpoAnalyticsReport -Id 'r1' } | Should -Throw '*Intune Administrator*'
+    }
+}
+
+Describe "Intune: stan migracji z hybrydy do Entra ID" {
+    BeforeAll {
+        $now = (Get-Date).ToUniversalTime()
+        $recent = $now.AddDays(-2).ToString('o')
+        $old = $now.AddDays(-200).ToString('o')
+        $script:Entra = @(
+            [PSCustomObject]@{ id = 'e1'; deviceId = 'D1'; displayName = 'PC-HYB-NOINTUNE'; operatingSystem = 'Windows'; operatingSystemVersion = '10.0.19045'; trustType = 'ServerAd'; accountEnabled = $true; approximateLastSignInDateTime = $recent }
+            [PSCustomObject]@{ id = 'e2'; deviceId = 'd2'; displayName = 'PC-HYB-INTUNE'; operatingSystem = 'Windows'; trustType = 'ServerAd'; accountEnabled = $true; approximateLastSignInDateTime = $recent }
+            [PSCustomObject]@{ id = 'e3'; deviceId = 'd3'; displayName = 'PC-HYB-READY'; operatingSystem = 'Windows'; trustType = 'ServerAd'; accountEnabled = $true; approximateLastSignInDateTime = $recent }
+            [PSCustomObject]@{ id = 'e4'; deviceId = 'd4'; displayName = 'PC-ENTRA'; operatingSystem = 'Windows'; trustType = 'AzureAd'; accountEnabled = $true; approximateLastSignInDateTime = $recent }
+            [PSCustomObject]@{ id = 'e5'; deviceId = 'd5'; displayName = 'PC-STARY'; operatingSystem = 'Windows'; trustType = 'ServerAd'; accountEnabled = $true; approximateLastSignInDateTime = $old }
+        )
+        $script:Intune = @(
+            [PSCustomObject]@{ id = 'm2'; deviceName = 'PC-HYB-INTUNE'; azureADDeviceId = 'D2'; complianceState = 'compliant'; lastSyncDateTime = $recent; serialNumber = 'SN2'; managementAgent = 'configurationManagerClientMdm'; operatingSystem = 'Windows' }
+            [PSCustomObject]@{ id = 'm3'; deviceName = 'PC-HYB-READY'; azureADDeviceId = 'd3'; complianceState = 'noncompliant'; lastSyncDateTime = $recent; serialNumber = 'SN3'; managementAgent = 'mdm'; operatingSystem = 'Windows' }
+            [PSCustomObject]@{ id = 'm4'; deviceName = 'PC-ENTRA'; azureADDeviceId = 'd4'; complianceState = 'compliant'; lastSyncDateTime = $recent; serialNumber = 'SN4'; managementAgent = 'mdm'; operatingSystem = 'Windows' }
+        )
+        $script:Autopilot = @(
+            [PSCustomObject]@{ id = 'a3'; serialNumber = 'sn3'; groupTag = 'Fala1'; deploymentProfileAssignmentStatus = 'assignedUnkownSyncState' }
+            [PSCustomObject]@{ id = 'a4'; serialNumber = 'SN4'; azureActiveDirectoryDeviceId = 'd4'; groupTag = 'Fala1'; deploymentProfileAssignmentStatus = 'assigned' }
+            [PSCustomObject]@{ id = 'a9'; serialNumber = 'SN9'; displayName = ''; deploymentProfileAssignmentStatus = 'notAssigned' }
+        )
+    }
+
+    It "etapy: hybryda bez Intune, w Intune bez Autopilot, gotowa (Autopilot po numerze seryjnym), zmigrowana, tylko w Autopilot, nieaktywna" {
+        $rows = @(ConvertTo-HTMigrationRows -Entra $script:Entra -Intune $script:Intune -Autopilot $script:Autopilot -StaleDays 90)
+        $rows.Count | Should -Be 6
+        $by = @{}; foreach ($r in $rows) { $by[$(if ($r.Komputer) { $r.Komputer } else { $r.'Numer seryjny' })] = $r }
+        $by['PC-HYB-NOINTUNE'].'Etap migracji' | Should -Be '1. Hybryda bez Intune'
+        $by['PC-HYB-NOINTUNE'].__flag | Should -Be 'warn'
+        $by['PC-HYB-INTUNE'].'Etap migracji' | Should -Be '2. Hybryda w Intune - brak w Autopilot'
+        $by['PC-HYB-INTUNE'].Zarządzanie | Should -Be 'Intune + ConfigMgr'
+        $by['PC-HYB-READY'].'Etap migracji' | Should -Be '3. Hybryda w Autopilot - gotowa do migracji'
+        $by['PC-HYB-READY'].'Group tag' | Should -Be 'Fala1'
+        $by['PC-HYB-READY'].Uwagi | Should -Match 'niezgodny'
+        $by['PC-ENTRA'].'Etap migracji' | Should -Be '4. Entra ID w Intune - zmigrowany'
+        $by['PC-ENTRA'].__flag | Should -Be 'ok'
+        $by['SN9'].'Etap migracji' | Should -Be 'Tylko w Autopilot (czeka na instalację)'
+        $by['SN9'].Uwagi | Should -Match 'Autopilot bez profilu'
+        $by['PC-STARY'].__stale | Should -BeTrue
+        $by['PC-STARY'].__flag | Should -Be 'muted'
+        $by['PC-HYB-READY'].__intuneId | Should -Be 'm3'
+    }
+
+    It "liczby: komputery aktywne, w Intune i w Autopilot (%), gotowe, zmigrowane, nieaktywne" {
+        $s = Get-HTMigrationStats -Rows @(ConvertTo-HTMigrationRows -Entra $script:Entra -Intune $script:Intune -Autopilot $script:Autopilot -StaleDays 90)
+        $s.Computers | Should -Be 4
+        $s.Hybrid | Should -Be 3
+        $s.Entra | Should -Be 1
+        $s.InIntunePct | Should -Be 75
+        $s.InAutopilotPct | Should -Be 50
+        $s.Ready | Should -Be 1
+        $s.Migrated | Should -Be 1
+        $s.NoIntune | Should -Be 1
+        $s.Stale | Should -Be 1
+        $s.AutopilotOnly | Should -Be 1
+    }
+
+    It "pobieranie: urządzenia Entra (v1.0), Intune (beta - rodzaj dołączenia i agent), Autopilot; filtr Windows" {
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest {
+            if ($Uri -like 'devices*') { return @([PSCustomObject]@{ deviceId = 'x'; operatingSystem = 'Windows' }, [PSCustomObject]@{ deviceId = 'y'; operatingSystem = 'iOS' }) }
+            if ($Uri -like 'deviceManagement/managedDevices*') { return @([PSCustomObject]@{ id = 'm'; operatingSystem = 'Android' }) }
+            return @()
+        }
+        $src = Get-HTMigrationSourceData -WindowsOnly
+        $src.Entra.Count | Should -Be 1
+        $src.Intune.Count | Should -Be 0
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -like 'deviceManagement/managedDevices*joinType*' -and $Beta -and $All }
+    }
+}
+
+Describe "Intune: ustawienia z GPO do przeniesienia" {
+    It "ustawienia z oceną obsługi w Intune, zakres, CSP, rozszerzenia nieobsługiwane; liczby" {
+        $report = [PSCustomObject]@{ id = 'r1'; displayName = 'Zabezpieczenia'; groupPolicyObjectId = '{AAAAAAAA-1111-2222-3333-444444444444}' }
+        $settings = @(
+            [PSCustomObject]@{ settingCategory = 'Windows Components/BitLocker'; settingName = 'Require additional authentication'; settingValue = '1'; settingValueDisplay = 'Enabled'; settingScope = 'device'; mdmSupportedState = 'supported'; mdmCspName = 'BitLocker'; mdmMinimumOSVersion = 17763; settingType = 'policy' }
+            [PSCustomObject]@{ settingCategory = 'Internet Explorer'; settingName = 'Stara opcja IE'; settingValue = '0'; settingScope = 'user'; mdmSupportedState = 'deprecated'; settingType = 'policy' }
+            [PSCustomObject]@{ settingCategory = 'System'; settingName = 'Nieobsługiwane'; settingValue = '5'; settingValueDisplayUnits = 'min'; settingScope = 'device'; mdmSupportedState = 'unsupported'; settingType = 'policy' }
+        )
+        $ext = @([PSCustomObject]@{ extensionType = 'Drive Maps'; nodeName = 'Z:'; namespaceUrl = 'http://www.microsoft.com/GroupPolicy/Settings/DriveMaps'; settingScope = 'user' })
+        $rows = @(ConvertTo-HTGpoSettingRows -Report $report -Settings $settings -Extensions $ext)
+        $rows.Count | Should -Be 4
+        $rows[0].'Obsługa w Intune' | Should -Be 'Obsługiwane'
+        $rows[0].Wartość | Should -Be 'Enabled'
+        $rows[0].Zakres | Should -Be 'Komputer'
+        $rows[0].'CSP (Intune)' | Should -Be 'BitLocker'
+        $rows[0].'Id GPO' | Should -Be 'aaaaaaaa-1111-2222-3333-444444444444'
+        $rows[1].__flag | Should -Be 'muted'
+        $rows[2].Wartość | Should -Be '5 min'
+        $rows[2].__flag | Should -Be 'warn'
+        $rows[3].Ustawienie | Should -Be 'Drive Maps: Z:'
+        $rows[3].'Obsługa w Intune' | Should -Be 'Nieobsługiwane (rozszerzenie)'
+        $s = Get-HTGpoSettingStats -Rows $rows
+        $s.Gpo | Should -Be 1
+        $s.Settings | Should -Be 4
+        $s.Supported | Should -Be 1
+        $s.SupportedPct | Should -Be 25
+        $s.Unsupported | Should -Be 2
+        $s.Deprecated | Should -Be 1
+    }
+    It "pobieranie ustawień i rozszerzeń raportu (beta, stronicowanie)" {
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest { @() }
+        Get-HTGpoSettingMappings -ReportId 'r 1' | Out-Null
+        Get-HTGpoUnsupportedExtensions -ReportId 'r1' | Out-Null
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -eq 'deviceManagement/groupPolicyMigrationReports/r%201/groupPolicySettingMappings' -and $Beta -and $All }
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -like '*/r1/unsupportedGroupPolicyExtensions' -and $Beta }
+    }
+}
+
+Describe "Intune: profile i zasady (przypisania i wyniki)" {
+    It "wiersz zasady: przypisane i wykluczone grupy, wszystkie urządzenia, wyniki, wyróżnienia" {
+        $policy = [PSCustomObject]@{
+            id = 'p1'; displayName = 'Wi-Fi biuro'; '@odata.type' = '#microsoft.graph.windows10WiFiConfiguration'; lastModifiedDateTime = '2026-12-01T10:00:00Z'
+            assignments = @(
+                [PSCustomObject]@{ target = [PSCustomObject]@{ '@odata.type' = '#microsoft.graph.groupAssignmentTarget'; groupId = 'g1' } }
+                [PSCustomObject]@{ target = [PSCustomObject]@{ '@odata.type' = '#microsoft.graph.exclusionGroupAssignmentTarget'; groupId = 'g2' } }
+                [PSCustomObject]@{ target = [PSCustomObject]@{ '@odata.type' = '#microsoft.graph.allDevicesAssignmentTarget' } }
+            )
+        }
+        $status = [PSCustomObject]@{ successCount = 40; errorCount = 2; failedCount = 1; conflictCount = 0; pendingCount = 3; notApplicableCount = 5 }
+        $row = ConvertTo-HTIntunePolicyRow -Policy $policy -Kind 'Profil konfiguracji' -GroupNames @{ g1 = 'Komputery - fala 1'; g2 = 'Serwery' } -Status $status -Base 'deviceManagement/deviceConfigurations'
+        $row.Platforma | Should -Be 'Windows'
+        $row.Przypisano | Should -Be 'Komputery - fala 1, Wszystkie urządzenia'
+        $row.Wykluczono | Should -Be 'Serwery'
+        $row.Sukces | Should -Be 40
+        $row.Błąd | Should -Be 3
+        $row.__flag | Should -Be 'warn'
+        $status.conflictCount = 2
+        (ConvertTo-HTIntunePolicyRow -Policy $policy -Kind 'x' -Status $status).__flag | Should -Be 'crit'
+        $catalog = [PSCustomObject]@{ id = 'c1'; name = 'BitLocker (katalog)'; platforms = 'windows10'; assignments = @() }
+        $c = ConvertTo-HTIntunePolicyRow -Policy $catalog -Kind 'Katalog ustawień' -NameProperty 'name'
+        $c.Nazwa | Should -Be 'BitLocker (katalog)'
+        $c.Platforma | Should -Be 'Windows'
+        $c.Sukces | Should -BeNullOrEmpty
+        $c.__flag | Should -Be 'muted'
+    }
+    It "przegląd: wszystkie źródła zasad, filtr platformy, nazwy grup i wyniki w zapytaniu zbiorczym" {
+        function global:Resolve-HTDirectoryObjectNames { param([string[]]$Ids) }
+        Mock -ModuleName GraphAPIIntune Write-Progress { }
+        Mock -ModuleName GraphAPIIntune Resolve-HTDirectoryObjectNames { @{ g1 = 'Fala 1' } }
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphBatch { @{ '0' = @{ Status = 200; Body = [PSCustomObject]@{ successCount = 5; errorCount = 0; conflictCount = 0 } } } }
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest {
+            if ($Uri -like 'deviceManagement/deviceConfigurations*') { return @([PSCustomObject]@{ id = 'p1'; displayName = 'Win'; '@odata.type' = '#microsoft.graph.windows10GeneralConfiguration'; assignments = @([PSCustomObject]@{ target = [PSCustomObject]@{ '@odata.type' = '#microsoft.graph.groupAssignmentTarget'; groupId = 'g1' } }) }, [PSCustomObject]@{ id = 'p2'; displayName = 'iPhone'; '@odata.type' = '#microsoft.graph.iosGeneralDeviceConfiguration'; assignments = @() }) }
+            return @()
+        }
+        try { $rows = @(Get-HTIntunePolicyOverview -Platform 'Windows') } finally { Remove-Item Function:\global:Resolve-HTDirectoryObjectNames -ErrorAction SilentlyContinue }
+        $rows.Count | Should -Be 1
+        $rows[0].Przypisano | Should -Be 'Fala 1'
+        $rows[0].Sukces | Should -Be 5
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -ParameterFilter { $Uri -like 'deviceManagement/configurationPolicies*' -and $Beta }
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphBatch -Times 1 -Exactly -ParameterFilter { $Requests[0].Url -eq 'deviceManagement/deviceConfigurations/p1/deviceStatusOverview' }
+    }
+}
+
+Describe "Intune: grupy urządzeń na fale migracji" {
+    It "reguła członkostwa z warunków (Windows, hybryda, group tag, prefiks, Intune) bez cudzysłowów z wartości" {
+        New-HTDeviceGroupRule -WindowsOnly -Join ServerAd | Should -Be '(device.deviceOSType -eq "Windows") and (device.deviceTrustType -eq "ServerAD")'
+        $rule = New-HTDeviceGroupRule -GroupTag 'Fala"1' -NamePrefix 'PC-' -IntuneManaged
+        $rule | Should -Be '(device.devicePhysicalIds -any (_ -eq "[OrderID]:Fala1")) and (device.displayName -startsWith "PC-") and (device.deviceManagementAppId -eq "0000000a-0000-0000-c000-000000000000")'
+        New-HTDeviceGroupRule -AutopilotOnly -Join AzureAd | Should -Be '(device.deviceTrustType -eq "AzureAD") and (device.devicePhysicalIds -any (_ -startsWith "[ZTDId]"))'
+        { New-HTDeviceGroupRule } | Should -Throw
+    }
+    It "podgląd członków: te same warunki na danych urządzeń Entra ID" {
+        $devices = @(
+            [PSCustomObject]@{ id = '1'; displayName = 'PC-001'; operatingSystem = 'Windows'; trustType = 'ServerAd'; isManaged = $true; accountEnabled = $true; physicalIds = @('[ZTDId]:abc', '[OrderID]:Fala1') }
+            [PSCustomObject]@{ id = '2'; displayName = 'pc-002'; operatingSystem = 'Windows'; trustType = 'ServerAd'; isManaged = $false; accountEnabled = $true; physicalIds = @() }
+            [PSCustomObject]@{ id = '3'; displayName = 'PC-003'; operatingSystem = 'Windows'; trustType = 'AzureAd'; isManaged = $true; accountEnabled = $false; physicalIds = @('[OrderID]:fala1') }
+            [PSCustomObject]@{ id = '4'; displayName = 'iPhone'; operatingSystem = 'iOS'; trustType = 'Workplace'; isManaged = $true; accountEnabled = $true; physicalIds = @() }
+        )
+        @(Get-HTDeviceGroupRulePreview -Devices $devices -Options @{ WindowsOnly = $true; Join = 'ServerAd' }).Count | Should -Be 2
+        $tag = @(Get-HTDeviceGroupRulePreview -Devices $devices -Options @{ GroupTag = 'Fala1' })
+        $tag.Count | Should -Be 2
+        $tag[0].'Group tag' | Should -Be 'Fala1'
+        $tag[0].Autopilot | Should -BeTrue
+        $tag[1].__flag | Should -Be 'muted'
+        @(Get-HTDeviceGroupRulePreview -Devices $devices -Options @{ AutopilotOnly = $true }).Count | Should -Be 1
+        @(Get-HTDeviceGroupRulePreview -Devices $devices -Options @{ NamePrefix = 'pc-'; IntuneManaged = $true; WindowsOnly = $true }).Count | Should -Be 2
+    }
+    It "nowa grupa: zabezpieczeń, dynamiczne członkostwo, przetwarzanie włączone" {
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest { [PSCustomObject]@{ id = 'g1' } }
+        New-HTDynamicDeviceGroup -Name 'Urządzenia - Fala 1' -Rule '(device.deviceOSType -eq "Windows")' | Out-Null
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -eq 'groups' -and $Method -eq 'POST' -and $Body.securityEnabled -and -not $Body.mailEnabled -and $Body.groupTypes -contains 'DynamicMembership' -and $Body.membershipRuleProcessingState -eq 'On' -and $Body.mailNickname -match '^urzdzeniafala1\d{4}$' }
+    }
+}
+
+Describe "Intune: podwójne obiekty komputerów po migracji" {
+    It "ta sama nazwa: hybryda (stary) + Entra ID (nowy) - nowszy zostaje, starszy do wyłączenia" {
+        $now = (Get-Date).ToUniversalTime()
+        $entra = @(
+            [PSCustomObject]@{ id = 'old'; deviceId = 'd-old'; displayName = 'PC-01'; trustType = 'ServerAd'; accountEnabled = $true; approximateLastSignInDateTime = $now.AddDays(-40).ToString('o') }
+            [PSCustomObject]@{ id = 'new'; deviceId = 'd-new'; displayName = 'pc-01'; trustType = 'AzureAd'; accountEnabled = $true; approximateLastSignInDateTime = $now.AddDays(-1).ToString('o') }
+            [PSCustomObject]@{ id = 'solo'; deviceId = 'd-solo'; displayName = 'PC-02'; trustType = 'ServerAd'; accountEnabled = $true; approximateLastSignInDateTime = $now.ToString('o') }
+            [PSCustomObject]@{ id = 'byod'; deviceId = 'd-byod'; displayName = 'PC-02'; trustType = 'Workplace'; accountEnabled = $true }
+            [PSCustomObject]@{ id = 'e1'; deviceId = 'e1'; displayName = 'PC-03'; trustType = 'AzureAd'; accountEnabled = $false; approximateLastSignInDateTime = $now.AddDays(-90).ToString('o') }
+            [PSCustomObject]@{ id = 'e2'; deviceId = 'e2'; displayName = 'PC-03'; trustType = 'AzureAd'; accountEnabled = $true; approximateLastSignInDateTime = $now.AddDays(-2).ToString('o') }
+        )
+        $intune = @([PSCustomObject]@{ id = 'm'; azureADDeviceId = 'D-NEW'; lastSyncDateTime = $now.ToString('o') })
+        $rows = @(Find-HTDuplicateDeviceObjects -Entra $entra -Intune $intune)
+        $rows.Count | Should -Be 4
+        $old = $rows | Where-Object Id -eq 'old'
+        $old.__stale | Should -BeTrue
+        $old.__hybrid | Should -BeTrue
+        $old.Zalecenie | Should -Match 'AD'
+        $new = $rows | Where-Object Id -eq 'new'
+        $new.__stale | Should -BeFalse
+        $new.Intune | Should -BeTrue
+        ($rows | Where-Object Id -eq 'e1').__flag | Should -Be 'muted'
+        ($rows | Where-Object Id -eq 'e2').Zalecenie | Should -Be 'najnowszy - zostaw'
+    }
+}
+
+Describe "Intune: gotowość szyfrowania i LAPS" {
+    It "klucz BitLocker i kopia LAPS w Entra ID, szyfrowanie wg Intune; hybryda bez klucza - wskazówka AD" {
+        $now = (Get-Date).ToUniversalTime()
+        $entra = @(
+            [PSCustomObject]@{ id = 'e1'; deviceId = 'D1'; displayName = 'PC-OK'; trustType = 'AzureAd'; accountEnabled = $true }
+            [PSCustomObject]@{ id = 'e2'; deviceId = 'd2'; displayName = 'PC-HYB'; trustType = 'ServerAd'; accountEnabled = $true }
+            [PSCustomObject]@{ id = 'e3'; deviceId = 'd3'; displayName = 'PC-OLDLAPS'; trustType = 'AzureAd'; accountEnabled = $true }
+        )
+        $intune = @(
+            [PSCustomObject]@{ id = 'm1'; azureADDeviceId = 'd1'; isEncrypted = $true; userPrincipalName = 'a@x.pl' }
+            [PSCustomObject]@{ id = 'm2'; azureADDeviceId = 'D2'; isEncrypted = $false }
+            [PSCustomObject]@{ id = 'm3'; azureADDeviceId = 'd3'; isEncrypted = $true }
+        )
+        $keys = @(
+            [PSCustomObject]@{ id = 'k1'; deviceId = 'd1'; volumeType = 'operatingSystemVolume'; createdDateTime = '2026-11-01T00:00:00Z' }
+            [PSCustomObject]@{ id = 'k3'; deviceId = 'd3'; volumeType = 'operatingSystemVolume'; createdDateTime = '2026-10-01T00:00:00Z' }
+        )
+        $laps = @(
+            [PSCustomObject]@{ id = 'd1'; lastBackupDateTime = $now.AddDays(-2).ToString('o') }
+            [PSCustomObject]@{ id = 'D3'; lastBackupDateTime = $now.AddDays(-60).ToString('o') }
+        )
+        $rows = @(ConvertTo-HTEncryptionReadinessRows -Intune $intune -Entra $entra -Keys $keys -Laps $laps -LapsMaxDays 30)
+        $rows[0].Gotowość | Should -Be 'gotowy'
+        $rows[0].__flag | Should -Be 'ok'
+        $rows[0].'Klucze BitLocker (Entra)' | Should -Be '1'
+        $rows[1].Gotowość | Should -Match 'niezaszyfrowany'
+        $rows[1].Gotowość | Should -Match 'sprawdź AD'
+        $rows[1].Gotowość | Should -Match 'brak kopii LAPS'
+        $rows[1].__flag | Should -Be 'crit'
+        $rows[2].Gotowość | Should -Be 'kopia LAPS starsza niż 30 dni'
+        $rows[2].__flag | Should -Be 'warn'
+        $noAccess = @(ConvertTo-HTEncryptionReadinessRows -Intune $intune -Entra $entra[1] -KeysError '403' -LapsError '403')
+        $noAccess[0].'Klucze BitLocker (Entra)' | Should -Be 'brak dostępu'
+        $noAccess[0].Gotowość | Should -Be 'niezaszyfrowany (Intune)'
+    }
+    It "pobieranie kluczy i kopii LAPS bez wartości (tylko metadane), z nagłówkami audytu; brak dostępu nie przerywa" {
+        Mock -ModuleName GraphAPIIntune Write-Log { }
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest {
+            if ($Uri -like 'directory/deviceLocalCredentials*') { throw 'Forbidden' }
+            return @()
+        }
+        $d = Get-HTEncryptionReadinessData
+        $d.LapsError | Should -Be 'Forbidden'
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -like 'informationProtection/bitlocker/recoveryKeys?$select=id,createdDateTime,deviceId,volumeType' -and $Headers['ocp-client-name'] -and $All }
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 0 -Exactly -ParameterFilter { $Uri -cmatch 'select=key|select=credentials|,credentials' }
+    }
+}
+
+Describe "Intune: rejestracja i ESP" {
+    It "ESP z aplikacjami blokującymi i krótkim limitem czasu; ograniczenia platform; domyślna konfiguracja" {
+        $esp = [PSCustomObject]@{ '@odata.type' = '#microsoft.graph.windows10EnrollmentCompletionPageConfiguration'; id = 'e1'; displayName = 'ESP fala 1'; priority = 1; showInstallationProgress = $true; installProgressTimeoutInMinutes = 45; selectedMobileAppIds = @('a1', 'a2'); allowDeviceUseOnInstallFailure = $false; assignments = @([PSCustomObject]@{ target = [PSCustomObject]@{ '@odata.type' = '#microsoft.graph.groupAssignmentTarget'; groupId = 'g1' } }) }
+        $row = ConvertTo-HTEnrollmentConfigRow -Config $esp -GroupNames @{ g1 = 'Fala 1' } -AppNames @{ a1 = 'Company Portal'; a2 = 'Office' }
+        $row.Rodzaj | Should -Be 'Strona stanu rejestracji (ESP)'
+        $row.'Aplikacje blokujące' | Should -Be 'Company Portal, Office'
+        $row.Ustawienia | Should -Match 'limit czasu: 45 min'
+        $row.Ustawienia | Should -Match 'wybrane aplikacje \(2\)'
+        $row.Przypisano | Should -Be 'Fala 1'
+        $row.__flag | Should -Be 'warn'
+        $restr = [PSCustomObject]@{ '@odata.type' = '#microsoft.graph.deviceEnrollmentPlatformRestrictionsConfiguration'; id = 'x_DefaultPlatformRestrictions'; displayName = 'All users'; priority = 0; windowsRestriction = [PSCustomObject]@{ platformBlocked = $false; personalDeviceEnrollmentBlocked = $true }; assignments = @() }
+        $r = ConvertTo-HTEnrollmentConfigRow -Config $restr
+        $r.Rodzaj | Should -Be 'Ograniczenia platform'
+        $r.Ustawienia | Should -Match 'Windows: dozwolone, prywatne zablokowane'
+        $r.Priorytet | Should -Be 'domyślna'
+        $r.__flag | Should -Be ''
+        (ConvertTo-HTEnrollmentConfigRow -Config ([PSCustomObject]@{ '@odata.type' = '#microsoft.graph.deviceEnrollmentLimitConfiguration'; id = 'l'; priority = 2; limit = 5; assignments = @() })).__flag | Should -Be 'muted'
+    }
+}
+
+Describe "Intune: akcje na fali urządzeń" {
+    It "Autopilot Reset = wipe z zachowaniem rejestracji, Fresh Start = cleanWindowsDevice (beta), synchronizacja" {
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest { }
+        Invoke-HTWaveDeviceAction -Id 'm1' -Action AutopilotReset | Should -Be 'Wysłano: Autopilot Reset'
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -eq 'deviceManagement/managedDevices/m1/wipe' -and $Body.keepEnrollmentData -and -not $Body.keepUserData }
+        Invoke-HTWaveDeviceAction -Id 'm1' -Action FreshStartKeep | Out-Null
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -eq 'deviceManagement/managedDevices/m1/cleanWindowsDevice' -and $Beta -and $Body.keepUserData }
+        Invoke-HTWaveDeviceAction -Id 'm1' -Action Wipe | Out-Null
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -like '*/wipe' -and -not $Body.keepEnrollmentData }
+        Invoke-HTWaveDeviceAction -Id 'm1' -Action Sync | Out-Null
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -like '*/syncDevice' -and $Method -eq 'POST' }
+        @((Get-HTWaveActions).Values | Where-Object { $_.Danger -and -not $_.Confirm }).Count | Should -Be 0
+    }
+    It "urządzenia grupy: urządzenia członkowie i (opcjonalnie) urządzenia użytkowników grupy" {
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest {
+            @([PSCustomObject]@{ '@odata.type' = '#microsoft.graph.device'; deviceId = 'D1' }, [PSCustomObject]@{ '@odata.type' = '#microsoft.graph.user'; userPrincipalName = 'Ala@x.pl' })
+        }
+        Mock -ModuleName GraphAPIIntune Get-HTIntuneDevices {
+            @([PSCustomObject]@{ Id = 'm1'; AzureADDeviceId = 'd1' }, [PSCustomObject]@{ Id = 'm2'; AzureADDeviceId = 'd2'; UserPrincipalName = 'ala@x.pl' }, [PSCustomObject]@{ Id = 'm3'; AzureADDeviceId = 'd3' })
+        }
+        @(Get-HTGroupIntuneDevices -GroupId 'g').Id | Should -Be @('m1')
+        @(Get-HTGroupIntuneDevices -GroupId 'g' -IncludeUserDevices).Id | Should -Be @('m1', 'm2')
+        $w = ConvertTo-HTWaveDeviceRow -Device ([PSCustomObject]@{ Id = 'm1'; DeviceName = 'PC'; OperatingSystem = 'Windows'; ComplianceState = 'noncompliant'; LastSync = (Get-Date).ToString('o') })
+        $w.__windows | Should -BeTrue
+        $w.__flag | Should -Be 'warn'
+    }
+}

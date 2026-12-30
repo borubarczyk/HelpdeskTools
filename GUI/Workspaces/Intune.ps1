@@ -2,7 +2,7 @@
 
 Register-HTWorkspace -Key 'Intune' -Title 'Intune' -Icon 'E7F8' -Panel 'devices' -Service 'Graph' `
     -Description 'Urządzenia Intune: szczegóły, zgodność, akcje zdalne (Defender, blokada, wipe), BitLocker i LAPS, raporty' `
-    -Categories @('Urządzenie', 'Akcje zdalne', 'Bezpieczeństwo', 'Autopilot', 'Aplikacje i aktualizacje', 'Porządki', 'Raporty')
+    -Categories @('Migracja', 'Urządzenie', 'Akcje zdalne', 'Bezpieczeństwo', 'Autopilot', 'Aplikacje i aktualizacje', 'Porządki', 'Raporty')
 
 $panel = New-HTTargetPanel -Key 'devices' -Title 'Urządzenia Intune' -Placeholder 'Szukaj (nazwa, użytkownik, numer seryjny, model)…' -EmptyIcon 'E7F8' `
     -EmptyText 'Połącz z Microsoft 365 i kliknij «Wczytaj».' -Describe {
@@ -16,6 +16,441 @@ Add-HTPanelLoader -Panel $panel -Service 'Graph' -Loader { param($p) Get-HTIntun
 Add-HTPanelHint -Panel $panel -Text 'Kropka: zielona - zgodne, czerwona - niezgodne, żółta - stan nieznany lub brak synchronizacji ponad 30 dni.' | Out-Null
 
 function Get-HTDeviceLabel { param($d) [string]$d.DeviceName }
+
+#region Migracja z hybrydy do Entra ID
+function Select-HTIntunePanelDevices {
+    # Zaznacza na liście urządzeń Intune (po lewej) urządzenia z wierszy wyników (kolumna __intuneId) - do akcji na fali urządzeń
+    param([AllowEmptyCollection()][object[]]$Rows = @())
+    $ids = @($Rows | ForEach-Object { if ($_.PSObject.Properties['__intuneId']) { [string]$_.__intuneId } } | Where-Object { $_ })
+    $p = Get-HTPanel 'devices'
+    if (-not $p -or $p.Table.Rows.Count -eq 0) { Show-HTWarning 'Najpierw wczytaj listę urządzeń Intune (przycisk «Wczytaj» po lewej).'; return }
+    $found = 0
+    foreach ($r in $p.Table.Rows) { $hit = $ids -contains [string]$r['Key']; $r['Sel'] = $hit; if ($hit) { $found++ } }
+    Update-HTTargetCount $p
+    Show-HTToast "Zaznaczono na liście urządzeń: $found z $($ids.Count) (pozostałe nie są w Intune)." $(if ($found) { 'ok' } else { 'warn' })
+}
+
+function Add-HTMigrationRowActions {
+    param([Parameter(Mandatory)][hashtable]$Module)
+    Add-HTRowAction -Module $Module -Text 'Zaznacz na liście urządzeń Intune' -Icon 'E8B3' -Action { param($m, $rows) Select-HTIntunePanelDevices -Rows $rows }
+    Add-HTRowAction -Module $Module -Text 'Przekaż do «Akcje na fali urządzeń»' -Icon 'E895' -Action { param($m, $rows) Send-HTRowsToWave -Rows $rows -Source "z modułu «$($m.Title)»" }
+    Add-HTRowAction -Module $Module -Text 'Kopiuj numery seryjne' -Icon 'E8C8' -Action {
+        param($m, $rows)
+        $serials = @($rows | ForEach-Object { [string]$_.'Numer seryjny' } | Where-Object { $_ } | Select-Object -Unique)
+        Set-HTClipboard ($serials -join "`r`n")
+        Show-HTToast "Skopiowano numerów seryjnych: $($serials.Count)." 'ok'
+    }
+    Add-HTRowAction -Module $Module -Text 'Otwórz w portalu Intune' -Icon 'E8A7' -Action {
+        param($m, $rows)
+        foreach ($r in @($rows | Where-Object { $_.__intuneId } | Select-Object -First 5)) { Start-Process "https://intune.microsoft.com/#view/Microsoft_Intune_Devices/DeviceSettingsMenuBlade/~/overview/mdmDeviceId/$($r.__intuneId)" }
+    }
+}
+
+Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.devices' -Title 'Stan migracji urządzeń' -Icon 'E7F8' -Service 'Graph' `
+    -Description 'Pulpit migracji z hybrydy do Entra ID: każdy komputer w jednym wierszu - rodzaj dołączenia (hybryda, Entra ID, BYOD), zarządzanie w Intune (także współzarządzanie ConfigMgr), zgodność, ostatnia synchronizacja i logowanie, Windows Autopilot (skrót sprzętowy, group tag, profil) i etap migracji: 1. hybryda bez Intune, 2. hybryda w Intune bez Autopilot, 3. gotowa do migracji, 4. zmigrowana.' -Build {
+    param($m)
+    foreach ($t in @(@('computers', 'Komputery (aktywne)', 'E7F8'), @('hybrid', 'Hybryda / Entra ID', 'E968'), @('intune', 'W Intune', 'E770'), @('autopilot', 'W Autopilot', 'E895'), @('ready', 'Gotowe do migracji', 'E73E'), @('migrated', 'Zmigrowane', 'E930'))) {
+        Add-HTStatTile -Module $m -Key $t[0] -Label $t[1] -Icon $t[2] | Out-Null
+    }
+    $row = Add-HTToolbarRow -Module $m
+    $m.C.Windows = Add-HTCheckBox -Parent $row -Text 'Tylko Windows' -Checked $true
+    Add-HTLabel -Parent $row -Text 'Nieaktywne po (dni):' | Out-Null
+    $m.C.Days = Add-HTNumeric -Parent $row -Value 90 -Minimum 14 -Maximum 3650
+    Add-HTButton -Parent $row -Module $m -Text 'Sprawdź stan' -Icon 'E9D9' -Primary -OnClick {
+        param($m)
+        if (-not (Assert-HTGraphScopes -Scopes @('DeviceManagementServiceConfig.ReadWrite.All') -Feature 'Stan migracji (Windows Autopilot)')) { return }
+        $cache = [hashtable]::Synchronized(@{ Stats = $null })
+        Invoke-HTQuery -Module $m -Name 'Stan migracji urządzeń' -Background -Arguments @{ Windows = (Test-HTChecked $m.C.Windows); Days = [int](Get-HTNum $m.C.Days); Cache = $cache } -ScriptBlock {
+            param($a)
+            $src = Get-HTMigrationSourceData -WindowsOnly:$a.Windows
+            $rows = @(ConvertTo-HTMigrationRows -Entra $src.Entra -Intune $src.Intune -Autopilot $src.Autopilot -StaleDays $a.Days)
+            $a.Cache.Stats = Get-HTMigrationStats -Rows $rows
+            $rows
+        } | Out-Null
+        $s = $cache.Stats
+        if (-not $s) { return }
+        Set-HTStatTile -Module $m -Key 'computers' -Value ([string]$s.Computers) -Label "Komputery (aktywne; nieaktywnych: $($s.Stale))"
+        Set-HTStatTile -Module $m -Key 'hybrid' -Value "$($s.Hybrid) / $($s.Entra)"
+        Set-HTStatTile -Module $m -Key 'intune' -Value "$($s.InIntunePct)%" -Tone $(if ($s.InIntunePct -ge 95) { 'ok' } elseif ($s.InIntunePct -ge 70) { 'warn' } else { 'crit' }) -Label "W Intune ($($s.InIntune); bez Intune: $($s.NoIntune))"
+        Set-HTStatTile -Module $m -Key 'autopilot' -Value "$($s.InAutopilotPct)%" -Tone $(if ($s.InAutopilotPct -ge 95) { 'ok' } elseif ($s.InAutopilotPct -ge 50) { 'warn' } else { 'crit' }) -Label "W Autopilot ($($s.InAutopilot); tylko w Autopilot: $($s.AutopilotOnly))"
+        Set-HTStatTile -Module $m -Key 'ready' -Value ([string]$s.Ready) -Tone $(if ($s.Ready) { 'info' } else { '' })
+        Set-HTStatTile -Module $m -Key 'migrated' -Value "$($s.MigratedPct)%" -Tone $(if ($s.MigratedPct -ge 95) { 'ok' } elseif ($s.MigratedPct -gt 0) { 'info' } else { '' }) -Label "Zmigrowane ($($s.Migrated))"
+    } | Out-Null
+    Add-HTLabel -Parent $row -Hint -Text 'Filtr kolumny «Etap migracji» - np. tylko komputery gotowe do migracji; prawy przycisk - zaznaczenie na liście urządzeń (akcje na fali), numery seryjne.' | Out-Null
+    Add-HTMigrationRowActions -Module $m
+}
+
+Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.gposettings' -Title 'Ustawienia z GPO do przeniesienia' -Icon 'E8A5' -Service 'Graph' `
+    -Description 'Co jeszcze siedzi w GPO: każde ustawienie z raportów «Analiza zasad grupy» z oceną Microsoftu - obsługiwane w Intune (z nazwą CSP i minimalną wersją Windows), nieobsługiwane albo przestarzałe - oraz rozszerzenia GPO, których Intune nie przeniesie (np. mapowanie dysków, drukarki, zadania). Eksport do Excela to gotowy plan przeniesienia ustawień.' -Build {
+    param($m)
+    foreach ($t in @(@('gpo', 'GPO', 'E8A5'), @('settings', 'Ustawienia', 'E713'), @('supported', 'Obsługiwane w Intune', 'E73E'), @('unsupported', 'Nieobsługiwane', 'E7BA'), @('deprecated', 'Przestarzałe', 'E711'))) {
+        Add-HTStatTile -Module $m -Key $t[0] -Label $t[1] -Icon $t[2] | Out-Null
+    }
+    $row = Add-HTToolbarRow -Module $m
+    $m.C.Active = Add-HTCheckBox -Parent $row -Text 'Tylko aktywne GPO wg listy (z «Analiza zasad grupy (GPO)»)'
+    Add-HTLabel -Parent $row -Text 'Pokaż:' | Out-Null
+    $m.C.Show = Add-HTComboBox -Parent $row -Items @('Wszystkie ustawienia', 'Nieobsługiwane i przestarzałe', 'Obsługiwane w Intune') -Width 220
+    Add-HTButton -Parent $row -Module $m -Text 'Pobierz ustawienia' -Icon 'E896' -Primary -OnClick {
+        param($m)
+        $list = $null
+        if (Test-HTChecked $m.C.Active) {
+            $gpoModule = Get-HTModuleInstance -Key 'int.gpanalytics'
+            $list = if ($gpoModule) { $gpoModule.Data.GpoList } else { $null }
+            if (-not $list) { Show-HTWarning 'Wczytaj listę GPO w module «Analiza zasad grupy (GPO)» (Intune > Porządki) albo odznacz «Tylko aktywne GPO».'; return }
+        }
+        $cache = [hashtable]::Synchronized(@{ Stats = $null })
+        Invoke-HTQuery -Module $m -Name 'Ustawienia z GPO' -Background -Arguments @{ List = $list; Show = [int]$m.C.Show.SelectedIndex; Cache = $cache } -ScriptBlock {
+            param($a)
+            $reports = @(Get-HTGpoAnalyticsReports)
+            if ($a.List) { $reports = @($reports | Where-Object { $g = $a.List.Map[(ConvertTo-HTGpoId $_.groupPolicyObjectId)]; $g -and $g.Active -ne $false }) }
+            $all = New-Object System.Collections.Generic.List[object]
+            $i = 0
+            foreach ($r in $reports) {
+                $i++
+                Write-Progress -Activity 'Ustawienia z GPO' -Status "$($r.displayName) ($i/$($reports.Count))" -PercentComplete ([int](100 * $i / [Math]::Max(1, $reports.Count)))
+                foreach ($row in @(ConvertTo-HTGpoSettingRows -Report $r -Settings @(Get-HTGpoSettingMappings -ReportId $r.id) -Extensions @(Get-HTGpoUnsupportedExtensions -ReportId $r.id))) { $all.Add($row) }
+            }
+            $a.Cache.Stats = Get-HTGpoSettingStats -Rows $all.ToArray()
+            switch ($a.Show) {
+                1 { $all | Where-Object { $_.'Obsługa w Intune' -notlike 'Obsługiwane*' } }
+                2 { $all | Where-Object { $_.'Obsługa w Intune' -like 'Obsługiwane*' } }
+                default { $all }
+            }
+        } | Out-Null
+        $s = $cache.Stats
+        if (-not $s) { return }
+        Set-HTStatTile -Module $m -Key 'gpo' -Value ([string]$s.Gpo)
+        Set-HTStatTile -Module $m -Key 'settings' -Value ([string]$s.Settings)
+        Set-HTStatTile -Module $m -Key 'supported' -Value "$($s.SupportedPct)%" -Tone $(if ($s.SupportedPct -ge 90) { 'ok' } elseif ($s.SupportedPct -ge 60) { 'warn' } else { 'crit' }) -Label "Obsługiwane w Intune ($($s.Supported))"
+        Set-HTStatTile -Module $m -Key 'unsupported' -Value ([string]$s.Unsupported) -Tone $(if ($s.Unsupported) { 'warn' } else { 'ok' })
+        Set-HTStatTile -Module $m -Key 'deprecated' -Value ([string]$s.Deprecated) -Tone $(if ($s.Deprecated) { 'off' } else { 'ok' })
+    } | Out-Null
+    Add-HTLabel -Parent $row -Hint -Text 'Żółte - nieobsługiwane (szukaj zamiennika: skrypt, aplikacja, zasada w katalogu ustawień), szare - przestarzałe. Eksport do Excela - plan migracji.' | Out-Null
+}
+
+Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.policies' -Title 'Profile i zasady Intune' -Icon 'E713' -Service 'Graph' `
+    -Description 'Wszystkie profile konfiguracji, katalog ustawień, szablony administracyjne (ADMX), zasady zgodności i skrypty PowerShell: platforma, przypisane i wykluczone grupy, wyniki urządzeń (sukces, błąd, konflikt, oczekuje). Czerwone - konflikty, żółte - błędy, szare - bez przypisań. Co dostaje konkretny komputer: Urządzenie > «Zgodność i zasady».' -Build {
+    param($m)
+    foreach ($t in @(@('total', 'Zasady', 'E713'), @('unassigned', 'Bez przypisań', 'E711'), @('errors', 'Z błędami', 'E7BA'), @('conflicts', 'Z konfliktami', 'EA39'))) {
+        Add-HTStatTile -Module $m -Key $t[0] -Label $t[1] -Icon $t[2] | Out-Null
+    }
+    $row = Add-HTToolbarRow -Module $m
+    Add-HTLabel -Parent $row -Text 'Platforma:' | Out-Null
+    $m.C.Platform = Add-HTComboBox -Parent $row -Items @('Windows', 'Wszystkie', 'macOS', 'iOS/iPadOS', 'Android') -Width 140
+    Add-HTButton -Parent $row -Module $m -Text 'Pobierz zasady' -Icon 'E72C' -Primary -OnClick {
+        param($m)
+        $platform = [string]$m.C.Platform.SelectedItem
+        if ($platform -eq 'Wszystkie') { $platform = '' }
+        Invoke-HTQuery -Module $m -Name 'Profile i zasady Intune' -Background -Arguments @{ Platform = $platform } -ScriptBlock { param($a) Get-HTIntunePolicyOverview -Platform $a.Platform | Sort-Object Rodzaj, Nazwa } | Out-Null
+        $rows = @(Get-HTResultSelection -Module $m -AllVisible)
+        Set-HTStatTile -Module $m -Key 'total' -Value ([string]$rows.Count)
+        $unassigned = @($rows | Where-Object { -not $_.Przypisano }).Count
+        $errors = @($rows | Where-Object { $_.Błąd }).Count
+        $conflicts = @($rows | Where-Object { $_.Konflikt }).Count
+        Set-HTStatTile -Module $m -Key 'unassigned' -Value ([string]$unassigned) -Tone $(if ($unassigned) { 'off' } else { 'ok' })
+        Set-HTStatTile -Module $m -Key 'errors' -Value ([string]$errors) -Tone $(if ($errors) { 'warn' } else { 'ok' })
+        Set-HTStatTile -Module $m -Key 'conflicts' -Value ([string]$conflicts) -Tone $(if ($conflicts) { 'crit' } else { 'ok' })
+    } | Out-Null
+    Add-HTLabel -Parent $row -Hint -Text 'Wyniki urządzeń - dla profili konfiguracji i zasad zgodności; prawy przycisk - urządzenia z błędem lub konfliktem.' | Out-Null
+    $showDevices = {
+        param($m, $rows, [string]$State)
+        $rows = @($rows | Where-Object { $_.__base -in 'deviceManagement/deviceConfigurations', 'deviceManagement/deviceCompliancePolicies' })
+        if (-not $rows.Count) { Show-HTWarning 'Wyniki urządzeń są dostępne dla profili konfiguracji i zasad zgodności (rodzaj w pierwszej kolumnie).'; return }
+        $data = @(foreach ($r in @($rows | Select-Object -First 5)) { Get-HTIntunePolicyDeviceStatuses -Base $r.__base -PolicyId $r.__policyId -State $State | ForEach-Object { $_ | Add-Member -NotePropertyName Zasada -NotePropertyValue $r.Nazwa -PassThru } })
+        Show-HTDataViewer -Title $(if ($State -eq 'all') { 'Urządzenia zasady' } else { 'Urządzenia z błędem lub konfliktem' }) -Data $data -ExportName 'urzadzenia_zasady' -Icon 'E7F8'
+    }
+    $m.Data.ShowDevices = $showDevices
+    Add-HTRowAction -Module $m -Text 'Urządzenia z błędem lub konfliktem' -Icon 'E7BA' -Action { param($m, $rows) & $m.Data.ShowDevices $m $rows 'problems' }
+    Add-HTRowAction -Module $m -Text 'Wszystkie urządzenia zasady' -Icon 'E7F8' -Action { param($m, $rows) & $m.Data.ShowDevices $m $rows 'all' }
+}
+
+function Get-HTWaveRuleOptions {
+    # Warunki reguły z paska modułu «Grupy urządzeń na fale migracji»
+    param([Parameter(Mandatory)][hashtable]$Module)
+    $c = $Module.C
+    return @{
+        Join          = @('', 'ServerAd', 'AzureAd')[[Math]::Max(0, [int]$c.Join.SelectedIndex)]
+        WindowsOnly   = [bool](Test-HTChecked $c.Windows)
+        GroupTag      = ([string]$c.Tag.Text).Trim()
+        AutopilotOnly = [bool](Test-HTChecked $c.Autopilot)
+        NamePrefix    = ([string]$c.Prefix.Text).Trim()
+        IntuneManaged = [bool](Test-HTChecked $c.Managed)
+    }
+}
+
+function Update-HTWaveRuleText {
+    param([Parameter(Mandatory)][hashtable]$Module)
+    $o = Get-HTWaveRuleOptions $Module
+    $Module.C.Rule.Text = try { New-HTDeviceGroupRule @o } catch { $_.Exception.Message }
+}
+
+Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.waves' -Title 'Grupy urządzeń na fale migracji' -Icon 'E902' -Service 'Graph' `
+    -Description 'Dynamiczne grupy urządzeń do przypisań Intune i fal migracji: warunki z listy (hybryda albo Entra ID, Windows, group tag Autopilot, tylko urządzenia z Autopilot, początek nazwy, zarządzane w Intune), gotowa reguła członkostwa, podgląd członków przed utworzeniem grupy i lista istniejących dynamicznych grup urządzeń. Wymaga Entra ID P1.' -Build {
+    param($m)
+    $row = Add-HTToolbarRow -Module $m -Title 'Warunki'
+    Add-HTLabel -Parent $row -Text 'Dołączenie:' | Out-Null
+    $m.C.Join = Add-HTComboBox -Parent $row -Items @('Dowolne', 'Hybryda (AD + Entra)', 'Entra ID') -Width 170
+    $m.C.Windows = Add-HTCheckBox -Parent $row -Text 'Windows' -Checked $true
+    Add-HTLabel -Parent $row -Text 'Group tag:' | Out-Null
+    $m.C.Tag = Add-HTTextBox -Parent $row -Width 130 -Placeholder 'np. Fala1'
+    $m.C.Autopilot = Add-HTCheckBox -Parent $row -Text 'Tylko z Autopilot'
+    Add-HTLabel -Parent $row -Text 'Nazwa zaczyna się od:' | Out-Null
+    $m.C.Prefix = Add-HTTextBox -Parent $row -Width 110 -Placeholder 'np. PC-'
+    $m.C.Managed = Add-HTCheckBox -Parent $row -Text 'Zarządzane w Intune'
+    $row2 = Add-HTToolbarRow -Module $m -Title 'Reguła'
+    $m.C.Rule = Add-HTTextBox -Parent $row2 -Width 620
+    $m.C.Rule.IsReadOnly = $true
+    foreach ($c in @($m.C.Windows, $m.C.Autopilot, $m.C.Managed)) { Register-HTControlHandler -Control $c -EventName 'Click' -Module $m -Action { param($m) Update-HTWaveRuleText $m } }
+    foreach ($c in @($m.C.Tag, $m.C.Prefix)) { Register-HTControlHandler -Control $c -EventName 'TextChanged' -Module $m -Action { param($m) Update-HTWaveRuleText $m } }
+    Register-HTControlHandler -Control $m.C.Join -EventName 'SelectionChanged' -Module $m -Action { param($m) Update-HTWaveRuleText $m }
+    Update-HTWaveRuleText $m
+    Add-HTButton -Parent $row2 -Module $m -Text 'Kopiuj regułę' -Icon 'E8C8' -NoRowMenu -OnClick { param($m) Set-HTClipboard ([string]$m.C.Rule.Text); Show-HTToast 'Skopiowano regułę członkostwa.' 'ok' } | Out-Null
+    $row3 = Add-HTToolbarRow -Module $m
+    Add-HTButton -Parent $row3 -Module $m -Text 'Podgląd członków' -Icon 'E7B3' -Primary -OnClick {
+        param($m)
+        $o = Get-HTWaveRuleOptions $m
+        try { New-HTDeviceGroupRule @o | Out-Null } catch { Show-HTWarning $_.Exception.Message; return }
+        Invoke-HTQuery -Module $m -Name 'Podgląd członków grupy urządzeń' -Background -Arguments @{ Options = $o } -ScriptBlock { param($a) Get-HTDeviceGroupRulePreview -Devices @(Get-HTEntraDevicesForRules) -Options $a.Options | Sort-Object Komputer } | Out-Null
+    } | Out-Null
+    Add-HTButton -Parent $row3 -Module $m -Text 'Utwórz grupę dynamiczną…' -Icon 'E710' -Create -OnClick {
+        param($m)
+        $o = Get-HTWaveRuleOptions $m
+        try { $rule = New-HTDeviceGroupRule @o } catch { Show-HTWarning $_.Exception.Message; return }
+        $suggest = if ($o.GroupTag) { "Urządzenia - $($o.GroupTag)" } elseif ($o.Join -eq 'ServerAd') { 'Urządzenia - hybryda' } elseif ($o.Join -eq 'AzureAd') { 'Urządzenia - Entra ID' } else { 'Urządzenia - fala' }
+        $form = Show-HTFormDialog -Title 'Nowa dynamiczna grupa urządzeń' -Icon 'E902' -OkText 'Utwórz' -Description "Reguła: $rule" -Fields @(
+            @{ Name = 'Name'; Label = 'Nazwa grupy'; Type = 'Text'; Default = $suggest; Required = $true }
+            @{ Name = 'Description'; Label = 'Opis'; Type = 'Text'; Default = 'Fala migracji - grupa dynamiczna urządzeń (Helpdesk Tools)' }
+        )
+        if (-not $form) { return }
+        if (-not (Assert-HTGraphScopes -Scopes @('Group.ReadWrite.All') -Feature 'Grupy dynamiczne urządzeń')) { return }
+        Invoke-HTAction -Name 'Utworzenie dynamicznej grupy urządzeń' -ScriptBlock {
+            $g = New-HTDynamicDeviceGroup -Name $form.Name -Rule $rule -Description $form.Description
+            Show-HTToast "Utworzono grupę «$($form.Name)». Członkowie pojawią się po przetworzeniu reguły (zwykle kilka minut)." 'ok'
+            Write-Log -Message "Utworzono dynamiczną grupę urządzeń $($form.Name) ($($g.id)): $rule" -Type 'Info'
+        }
+    } | Out-Null
+    Add-HTButton -Parent $row3 -Module $m -Text 'Istniejące grupy urządzeń' -Icon 'E8FD' -OnClick {
+        param($m)
+        Invoke-HTQuery -Module $m -Name 'Dynamiczne grupy urządzeń' -Background -ScriptBlock { Get-HTDynamicDeviceGroups | Sort-Object Grupa } | Out-Null
+    } | Out-Null
+    Add-HTLabel -Parent $row3 -Hint -Text 'Podgląd liczy członków po stronie programu z danych Entra ID - grupa w Entra ID wypełnia się po przetworzeniu reguły.' | Out-Null
+}
+
+Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.duplicates' -Title 'Podwójne obiekty komputerów' -Icon 'E8C8' -Service 'Graph' `
+    -Description 'Po ponownej instalacji komputer ma w Entra ID dwa obiekty: stary hybrydowy (z AD) i nowy Entra ID - albo kilka obiektów Entra ID. Lista komputerów z tą samą nazwą: nowszy obiekt (ostatnie logowanie) zostaje, starsze są do wyłączenia. Obiekty hybrydowe wyłącza się w lokalnym AD (synchronizacja), obiekty Entra ID - tutaj, z możliwością cofnięcia.' -Build {
+    param($m)
+    $row = Add-HTToolbarRow -Module $m
+    Add-HTButton -Parent $row -Module $m -Text 'Szukaj podwójnych obiektów' -Icon 'E721' -Primary -OnClick {
+        param($m)
+        Invoke-HTQuery -Module $m -Name 'Podwójne obiekty komputerów' -Background -ScriptBlock {
+            $entra = @(Get-HTEntraDevicesForRules)
+            $intune = @(Invoke-HTGraphRequest -Uri 'deviceManagement/managedDevices?$select=id,azureADDeviceId,lastSyncDateTime' -All)
+            Find-HTDuplicateDeviceObjects -Entra $entra -Intune $intune
+        } | Out-Null
+    } | Out-Null
+    Add-HTButton -Parent $row -Module $m -Text 'Zaznacz starsze obiekty' -Icon 'E8B3' -NoRowMenu -OnClick { param($m) $n = Select-HTResultRows -Module $m -Where { param($r) $r.__stale -and $r.Włączony }; Show-HTToast "Zaznaczono starszych, włączonych obiektów: $n." 'info' } | Out-Null
+    Add-HTLabel -Parent $row -Hint -Text 'Wyłączenie obiektu Entra ID można cofnąć (Automatyzacja > Cofnij). Usuń dopiero po okresie obserwacji (Porządki > Nieaktywne urządzenia Entra ID).' | Out-Null
+    Add-HTRowAction -Module $m -Text 'Wyłącz starszy obiekt' -Icon 'E711' -Danger -Action {
+        param($m, $rows)
+        $keep = @($rows | Where-Object { -not $_.__stale })
+        $hybrid = @($rows | Where-Object { $_.__stale -and $_.__hybrid })
+        $targets = @($rows | Where-Object { $_.__stale -and -not $_.__hybrid -and $_.Włączony })
+        if ($keep.Count) { Write-Log -Message "Podwójne obiekty: pominięto najnowsze obiekty ($($keep.Count)): $(@($keep | ForEach-Object { $_.Komputer }) -join ', ')" -Type 'Info' }
+        if ($hybrid.Count) { Show-HTToast "Obiekty hybrydowe ($($hybrid.Count)) wyłącz w lokalnym AD - prawy przycisk «Wyłącz komputer w AD»." 'warn' }
+        if (-not $targets.Count) { Show-HTWarning 'Wśród zaznaczonych nie ma starszych, włączonych obiektów Entra ID do wyłączenia (najnowsze obiekty są pomijane).'; return }
+        Invoke-HTRowAction -Module $m -Name 'Wyłączenie starszego obiektu komputera' -Rows $targets -Danger -Confirm 'Wyłączyć starsze obiekty Entra ID zaznaczonych komputerów? Najnowsze obiekty zostają bez zmian; wyłączenie można cofnąć.' -Label { param($r) "$($r.Komputer) ($($r.Obiekt), logowanie: $($r.'Ostatnie logowanie'))" } -Action {
+            param($r)
+            Set-HTEntraDeviceEnabled -Id $r.Id -Enabled $false
+            Register-HTUndo -Operation 'Wyłączenie urządzenia Entra ID' -Object $r.Komputer -Kind 'EntraDevice' -Data @{ Id = $r.Id }
+            'Wyłączono'
+        } -Refresh { param($m) Invoke-HTModulePrimary $m }
+    }
+    Add-HTRowAction -Module $m -Text 'Wyłącz komputer w AD' -Icon 'E7E8' -Danger -Action {
+        param($m, $rows)
+        $targets = @($rows | Where-Object { $_.__stale -and $_.__hybrid })
+        if (-not $targets.Count) { Show-HTWarning 'Zaznacz starsze obiekty hybrydowe (kolumna «Obiekt»: Hybryda).'; return }
+        if (-not (Test-HTADAvailable)) { Show-HTWarning 'Brak modułu ActiveDirectory (RSAT) albo połączenia z domeną - wyłącz komputery w «Użytkownicy i komputery usługi Active Directory».'; return }
+        Invoke-HTRowAction -Module $m -Name 'Wyłączenie komputera w AD' -Rows $targets -Danger -Confirm 'Wyłączyć konta komputerów w lokalnym AD? Nowy obiekt Entra ID zostaje; po synchronizacji Entra Connect stary obiekt hybrydowy zostanie wyłączony.' -Label { param($r) $r.Komputer } -Action {
+            param($r)
+            Set-HTADAccountState -Identity "$($r.Komputer)`$" -State Disable
+            'Wyłączono w AD'
+        }
+    }
+}
+
+Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.encryption' -Title 'Gotowość szyfrowania i LAPS' -Icon 'E72E' -Service 'Graph' `
+    -Description 'Przed ponowną instalacją komputera: czy dysk jest zaszyfrowany (Intune), czy klucz odzyskiwania BitLocker jest w Entra ID (u komputerów hybrydowych bywa tylko w AD) i czy hasło administratora lokalnego ma kopię w Windows LAPS w Entra ID. Lista pokazuje tylko liczbę kluczy i daty kopii - bez wartości kluczy i haseł.' -Build {
+    param($m)
+    foreach ($t in @(@('computers', 'Komputery Windows', 'E7F8'), @('encrypted', 'Zaszyfrowane', 'E72E'), @('keys', 'Klucz BitLocker w Entra ID', 'E8D7'), @('laps', 'Kopia LAPS', 'E192'), @('ready', 'Gotowe', 'E73E'))) {
+        Add-HTStatTile -Module $m -Key $t[0] -Label $t[1] -Icon $t[2] | Out-Null
+    }
+    $row = Add-HTToolbarRow -Module $m
+    Add-HTLabel -Parent $row -Text 'Kopia LAPS nie starsza niż (dni):' | Out-Null
+    $m.C.Days = Add-HTNumeric -Parent $row -Value 30 -Minimum 1 -Maximum 365
+    $m.C.Active = Add-HTCheckBox -Parent $row -Text 'Tylko aktywne (90 dni)' -Checked $true
+    Add-HTButton -Parent $row -Module $m -Text 'Sprawdź gotowość' -Icon 'E9D9' -Primary -OnClick {
+        param($m)
+        $cache = [hashtable]::Synchronized(@{ Rows = $null; Errors = $null })
+        Invoke-HTQuery -Module $m -Name 'Gotowość szyfrowania i LAPS' -Background -Arguments @{ Days = [int](Get-HTNum $m.C.Days); Active = (Test-HTChecked $m.C.Active); Cache = $cache } -ScriptBlock {
+            param($a)
+            $d = Get-HTEncryptionReadinessData
+            $entra = @($d.Entra)
+            if ($a.Active) { $entra = @($entra | Where-Object { $idle = Get-HTDaysSince $_.approximateLastSignInDateTime; $null -ne $idle -and $idle -le 90 }) }
+            $rows = @(ConvertTo-HTEncryptionReadinessRows -Intune $d.Intune -Entra $entra -Keys $d.Keys -Laps $d.Laps -KeysError $d.KeysError -LapsError $d.LapsError -LapsMaxDays $a.Days | Sort-Object Gotowość, Komputer)
+            $a.Cache.Rows = $rows
+            $a.Cache.Errors = @($d.KeysError, $d.LapsError)
+            $rows
+        } | Out-Null
+        if ($null -eq $cache.Rows) { return }
+        $rows = @($cache.Rows)
+        $pct = { param($n) if ($rows.Count) { [int][Math]::Round(100.0 * $n / $rows.Count) } else { 0 } }
+        $tone = { param($p) if ($p -ge 95) { 'ok' } elseif ($p -ge 70) { 'warn' } else { 'crit' } }
+        $enc = @($rows | Where-Object { $_.'Zaszyfrowany (Intune)' -eq $true }).Count
+        $keys = @($rows | Where-Object { $_.'Klucze BitLocker (Entra)' -match '^[1-9]' }).Count
+        $laps = @($rows | Where-Object { $_.'Kopia LAPS' -and $_.'Kopia LAPS' -ne 'brak dostępu' }).Count
+        $ready = @($rows | Where-Object { $_.__ready }).Count
+        Set-HTStatTile -Module $m -Key 'computers' -Value ([string]$rows.Count)
+        Set-HTStatTile -Module $m -Key 'encrypted' -Value "$(& $pct $enc)%" -Tone (& $tone (& $pct $enc)) -Label "Zaszyfrowane ($enc)"
+        if ($cache.Errors[0]) { Set-HTStatTile -Module $m -Key 'keys' -Value '?' -Tone 'off' -Label 'Klucz BitLocker - brak dostępu' }
+        else { Set-HTStatTile -Module $m -Key 'keys' -Value "$(& $pct $keys)%" -Tone (& $tone (& $pct $keys)) -Label "Klucz BitLocker w Entra ID ($keys)" }
+        if ($cache.Errors[1]) { Set-HTStatTile -Module $m -Key 'laps' -Value '?' -Tone 'off' -Label 'Kopia LAPS - brak dostępu' }
+        else { Set-HTStatTile -Module $m -Key 'laps' -Value "$(& $pct $laps)%" -Tone (& $tone (& $pct $laps)) -Label "Kopia LAPS ($laps)" }
+        Set-HTStatTile -Module $m -Key 'ready' -Value "$ready / $($rows.Count)" -Tone (& $tone (& $pct $ready))
+        if ($cache.Errors[0] -or $cache.Errors[1]) { Show-HTToast 'Część danych bez dostępu (klucze BitLocker albo LAPS) - szczegóły w dzienniku. Potrzebne role: np. Cloud Device Administrator / Helpdesk Administrator.' 'warn' 8 }
+    } | Out-Null
+    Add-HTLabel -Parent $row -Hint -Text 'Czerwone - brak klucza w Entra ID albo dysk niezaszyfrowany. Klucz z AD do Entra ID: akcja «Rotacja kluczy BitLocker» (prawy przycisk) albo BackupToAAD-BitLockerKeyProtector na komputerze.' | Out-Null
+    Add-HTRowAction -Module $m -Text 'Rotacja kluczy BitLocker (zapis w Entra ID)' -Icon 'E8D7' -Danger -Action {
+        param($m, $rows)
+        $targets = @($rows | Where-Object { $_.__intuneId })
+        if (-not $targets.Count) { Show-HTWarning 'Rotacja wymaga urządzeń zarządzanych w Intune (kolumna «Intune»).'; return }
+        Invoke-HTRowAction -Module $m -Name 'Rotacja kluczy BitLocker' -Rows $targets -Confirm 'Wygenerować nowe hasła odzyskiwania BitLocker na zaznaczonych komputerach? Nowy klucz zostanie zapisany w Entra ID przy następnej synchronizacji.' -Label { param($r) $r.Komputer } -Action { param($r) Invoke-HTIntuneDeviceAction -Id $r.__intuneId -Action RotateBitLocker }
+    }
+    Add-HTRowAction -Module $m -Text 'Rotacja hasła LAPS' -Icon 'E192' -Danger -Action {
+        param($m, $rows)
+        $targets = @($rows | Where-Object { $_.__intuneId })
+        if (-not $targets.Count) { Show-HTWarning 'Rotacja wymaga urządzeń zarządzanych w Intune (kolumna «Intune»).'; return }
+        Invoke-HTRowAction -Module $m -Name 'Rotacja hasła LAPS' -Rows $targets -Confirm 'Wymusić nowe hasło administratora lokalnego (Windows LAPS) na zaznaczonych komputerach?' -Label { param($r) $r.Komputer } -Action { param($r) Invoke-HTIntuneDeviceAction -Id $r.__intuneId -Action RotateLaps }
+    }
+    Add-HTRowAction -Module $m -Text 'Zaznacz na liście urządzeń Intune' -Icon 'E8B3' -Action { param($m, $rows) Select-HTIntunePanelDevices -Rows $rows }
+}
+
+Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.enrollment' -Title 'Rejestracja i ESP' -Icon 'E8F1' -Service 'Graph' `
+    -Description 'Konfiguracje rejestracji urządzeń w Intune: ograniczenia platform (czy wolno rejestrować Windows, urządzenia prywatne, minimalna wersja), limit urządzeń na użytkownika, Strona stanu rejestracji (ESP) z aplikacjami blokującymi i limitem czasu, Windows Hello for Business i współzarządzanie ConfigMgr - z priorytetem i przypisanymi grupami. Profile wdrażania: Autopilot > «Profile Autopilot».' -Build {
+    param($m)
+    $row = Add-HTToolbarRow -Module $m
+    Add-HTButton -Parent $row -Module $m -Text 'Pobierz konfiguracje' -Icon 'E896' -Primary -OnClick {
+        param($m)
+        if (-not (Assert-HTGraphScopes -Scopes @('DeviceManagementServiceConfig.ReadWrite.All') -Feature 'Rejestracja urządzeń i ESP')) { return }
+        Invoke-HTQuery -Module $m -Name 'Rejestracja i ESP' -Background -ScriptBlock { Get-HTEnrollmentConfigurations | Sort-Object Rodzaj, @{ Expression = { if ($_.Priorytet -eq 'domyślna') { [int]::MaxValue } else { [int]$_.Priorytet } } } } | Out-Null
+    } | Out-Null
+    Add-HTLabel -Parent $row -Hint -Text 'Żółte - ESP z limitem czasu poniżej 60 minut (instalacja aplikacji przy ponownej instalacji często trwa dłużej), szare - bez przypisań. Niższy priorytet wygrywa; «domyślna» obowiązuje wszystkich bez innej konfiguracji.' | Out-Null
+}
+
+function Complete-HTWaveLoad {
+    # Fala = urządzenia w tabeli wyników modułu «Akcje na fali urządzeń» (po wczytaniu z grupy, listy albo pliku)
+    param([Parameter(Mandatory)][hashtable]$Module, [string]$Source = '')
+    $Module.Data.Ids = @(Get-HTResultSelection -Module $Module -AllVisible | ForEach-Object { [string]$_.__intuneId } | Where-Object { $_ } | Select-Object -Unique)
+    $Module.Data.Source = $Source
+    $Module.C.Info.Text = "Fala: $($Module.Data.Ids.Count) urządzeń$(if ($Source) { " - $Source" })"
+}
+
+function Show-HTWaveRows {
+    # Wiersze urządzeń fali w module «Akcje na fali urządzeń» (-Devices: obiekty Get-HTIntuneDevices)
+    param([Parameter(Mandatory)][hashtable]$Module, [AllowEmptyCollection()][object[]]$Devices = @(), [string]$Source = '')
+    Reset-HTResults -Module $Module
+    Add-HTResultRows -Module $Module -Objects @($Devices | ForEach-Object { ConvertTo-HTWaveDeviceRow -Device $_ } | Sort-Object Komputer)
+    Complete-HTWaveLoad -Module $Module -Source $Source
+}
+
+function Send-HTRowsToWave {
+    # Przekazuje urządzenia z wierszy innego modułu (kolumna __intuneId) do «Akcje na fali urządzeń» (pobranie w tle)
+    param([AllowEmptyCollection()][object[]]$Rows = @(), [string]$Source = '')
+    $ids = @($Rows | ForEach-Object { if ($_.PSObject.Properties['__intuneId']) { [string]$_.__intuneId } } | Where-Object { $_ } | Select-Object -Unique)
+    if (-not $ids.Count) { Show-HTWarning 'Wśród zaznaczonych wierszy nie ma urządzeń zarządzanych w Intune.'; return }
+    $wave = Get-HTModuleInstance -Key 'int.mig.wave'
+    Show-HTModule -Key 'int.mig.wave'
+    Invoke-HTQuery -Module $wave -Name 'Urządzenia fali' -Background -Arguments @{ Ids = $ids } -ScriptBlock { param($a) Get-HTIntuneDevices | Where-Object { $a.Ids -contains [string]$_.Id } | ForEach-Object { ConvertTo-HTWaveDeviceRow -Device $_ } | Sort-Object Komputer } | Out-Null
+    Complete-HTWaveLoad -Module $wave -Source $Source
+}
+
+Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.wave' -Title 'Akcje na fali urządzeń' -Icon 'E895' -Service 'Graph' `
+    -Description 'Fala migracji = lista urządzeń Intune z grupy, z zaznaczonych na liście urządzeń, z pliku (nazwy albo numery seryjne) albo przekazana z «Stan migracji urządzeń». Na zaznaczonych wierszach: synchronizacja, ponowne uruchomienie, Autopilot Reset, Fresh Start albo pełne czyszczenie - z potwierdzeniem, wpisaniem słowa przy akcjach usuwających dane i raportem wyniku dla każdego urządzenia.' -Build {
+    param($m)
+    $row = Add-HTToolbarRow -Module $m -Title 'Urządzenia fali'
+    $m.C.UserDevices = Add-HTCheckBox -Parent $row -Text 'Z grupy także urządzenia jej użytkowników'
+    Add-HTButton -Parent $row -Module $m -Text 'Z grupy…' -Icon 'E902' -NoRowMenu -OnClick {
+        param($m)
+        $groups = @(Invoke-HTAction -Name 'Grupy' -ScriptBlock { Invoke-HTGraphRequest -Uri 'groups?$select=id,displayName,description,membershipRule&$filter=securityEnabled eq true&$top=999' -All | Sort-Object displayName | ForEach-Object { [PSCustomObject]@{ Grupa = $_.displayName; Rodzaj = $(if ($_.membershipRule) { 'dynamiczna' } else { 'przypisana' }); Opis = $_.description; Id = $_.id } } })
+        $pick = Show-HTSelectionDialog -Title 'Grupa fali' -Prompt 'Urządzenia Intune członków grupy (grupy zagnieżdżone też).' -Items $groups -Icon 'E902'
+        if (-not $pick) { return }
+        $g = @($pick)[0]
+        Invoke-HTQuery -Module $m -Name 'Urządzenia grupy' -Background -Arguments @{ Id = $g.Id; Users = (Test-HTChecked $m.C.UserDevices) } -ScriptBlock { param($a) Get-HTGroupIntuneDevices -GroupId $a.Id -IncludeUserDevices:$a.Users | ForEach-Object { ConvertTo-HTWaveDeviceRow -Device $_ } | Sort-Object Komputer } | Out-Null
+        Complete-HTWaveLoad -Module $m -Source "grupa $($g.Grupa)"
+    } | Out-Null
+    Add-HTButton -Parent $row -Module $m -Text 'Z zaznaczonych na liście' -Icon 'E8B3' -NoRowMenu -OnClick {
+        param($m)
+        $targets = @(Get-HTTargets -Module $m)
+        if ($targets.Count) { Show-HTWaveRows -Module $m -Devices $targets -Source 'lista urządzeń' }
+    } | Out-Null
+    Add-HTButton -Parent $row -Module $m -Text 'Z listy nazw / numerów seryjnych…' -Icon 'E8FD' -NoRowMenu -OnClick {
+        param($m)
+        $text = Show-InputBox -Title 'Urządzenia fali' -Prompt 'Nazwy komputerów albo numery seryjne - jeden w linii, albo zostaw puste i wczytaj plik Excel, CSV albo TXT.' -Multiline -AllowEmpty -Icon 'E8FD'
+        if ($null -eq $text) { return }
+        $ids = @(Split-HTInputList -Text $text)
+        if (-not $ids.Count) {
+            $dialog = New-Object Microsoft.Win32.OpenFileDialog
+            $dialog.Filter = 'Excel, CSV lub TXT (*.xlsx;*.csv;*.txt)|*.xlsx;*.csv;*.txt|Wszystkie pliki (*.*)|*.*'
+            if ($dialog.ShowDialog() -ne $true) { return }
+            $ids = @(Import-HTIdentityFile -Path $dialog.FileName)
+        }
+        if (-not $ids.Count) { return }
+        $wanted = @($ids | ForEach-Object { $_.Trim().ToUpperInvariant() })
+        Invoke-HTQuery -Module $m -Name 'Urządzenia fali z listy' -Background -Arguments @{ Wanted = $wanted } -ScriptBlock {
+            param($a)
+            Get-HTIntuneDevices | Where-Object { $a.Wanted -contains ([string]$_.DeviceName).ToUpperInvariant() -or $a.Wanted -contains ([string]$_.SerialNumber).ToUpperInvariant() } | ForEach-Object { ConvertTo-HTWaveDeviceRow -Device $_ } | Sort-Object Komputer
+        } | Out-Null
+        Complete-HTWaveLoad -Module $m -Source 'lista z pliku'
+        $found = @(Get-HTResultSelection -Module $m -AllVisible | ForEach-Object { ([string]$_.Komputer).ToUpperInvariant(); ([string]$_.'Numer seryjny').ToUpperInvariant() })
+        $missing = @($wanted | Where-Object { $found -notcontains $_ })
+        if ($missing.Count) { Show-HTWarning -Title 'Urządzenia fali' -Text ("Nie znaleziono w Intune ($($missing.Count)):`n" + (($missing | Select-Object -First 40) -join "`n")) }
+    } | Out-Null
+    $m.C.Info = Add-HTLabel -Parent $row -Text 'Fala: brak urządzeń'
+    $row2 = Add-HTToolbarRow -Module $m -Title 'Akcja'
+    $actions = Get-HTWaveActions
+    $m.Data.ActionKeys = @($actions.Keys)
+    $m.C.Action = Add-HTComboBox -Parent $row2 -Items @($actions.Values | ForEach-Object { $_.Text }) -Width 280
+    Add-HTButton -Parent $row2 -Module $m -Text 'Odśwież stan' -Icon 'E72C' -Primary -OnClick {
+        param($m)
+        $ids = @($m.Data.Ids)
+        if (-not $ids.Count) { Show-HTWarning 'Najpierw wybierz urządzenia fali (z grupy, z listy albo z pliku).'; return }
+        Invoke-HTQuery -Module $m -Name 'Stan urządzeń fali' -Background -Arguments @{ Ids = $ids } -ScriptBlock { param($a) Get-HTIntuneDevices | Where-Object { $a.Ids -contains [string]$_.Id } | ForEach-Object { ConvertTo-HTWaveDeviceRow -Device $_ } | Sort-Object Komputer } | Out-Null
+    } | Out-Null
+    Add-HTButton -Parent $row2 -Module $m -Text 'Wykonaj na zaznaczonych…' -Icon 'E768' -Danger -OnClick {
+        param($m)
+        $rows = @(Get-HTResultSelection -Module $m)
+        if (-not $rows.Count) { Show-HTWarning 'Zaznacz urządzenia w tabeli (Ctrl+A - wszystkie).'; return }
+        $key = $m.Data.ActionKeys[[Math]::Max(0, [int]$m.C.Action.SelectedIndex)]
+        $def = (Get-HTWaveActions)[$key]
+        if ($key -in 'AutopilotReset', 'FreshStart', 'FreshStartKeep') {
+            $other = @($rows | Where-Object { -not $_.__windows })
+            if ($other.Count) { Write-Log -Message "Akcje na fali: pominięto urządzenia inne niż Windows ($($other.Count)): $(@($other | ForEach-Object { $_.Komputer }) -join ', ')" -Type 'Info' }
+            $rows = @($rows | Where-Object { $_.__windows })
+            if (-not $rows.Count) { Show-HTWarning "$($def.Text) dotyczy tylko komputerów Windows."; return }
+        }
+        $what = switch ($key) {
+            'AutopilotReset' { 'Autopilot Reset usuwa aplikacje, dane i ustawienia użytkowników, zostawia rejestrację w Entra ID i Intune; komputer wraca do ekranu logowania gotowy dla nowego użytkownika.' }
+            'FreshStart' { 'Fresh Start instaluje Windows od nowa (bez aplikacji producenta), usuwa dane użytkowników; urządzenie trzeba ponownie zarejestrować.' }
+            'FreshStartKeep' { 'Fresh Start instaluje Windows od nowa (bez aplikacji producenta) z zachowaniem danych użytkowników; urządzenie trzeba ponownie zarejestrować.' }
+            'Wipe' { 'Pełne czyszczenie przywraca ustawienia fabryczne i usuwa wszystkie dane; komputer z Autopilot przejdzie ponownie wdrożenie.' }
+            default { "$($def.Text) wybranych urządzeń." }
+        }
+        $params = @{ Module = $m; Name = "Fala: $($def.Text)"; Rows = $rows; Confirm = "$what`n`nWykonać na $($rows.Count) urządzeniach?"; Label = { param($r) "$($r.Komputer) ($($r.Użytkownik))" }; Summary = @("Akcja: $($def.Text)", "Urządzeń: $($rows.Count)", "Źródło fali: $($m.Data.Source)") }
+        if ($def.Danger) { $params.Danger = $true; $params.TypeToConfirm = $def.Confirm }
+        Invoke-HTRowAction @params -Action { param($r) Invoke-HTWaveDeviceAction -Id $r.__intuneId -Action $key }
+    } | Out-Null
+    Add-HTLabel -Parent $row2 -Hint -Text 'Akcje usuwające dane wymagają wpisania słowa; wynik dla każdego urządzenia trafia do raportu operacji i dziennika.' | Out-Null
+}
+#endregion
 
 #region Urządzenie
 Register-HTModule -Workspace 'Intune' -Category 'Urządzenie' -Key 'int.details' -Title 'Szczegóły' -Icon 'E8A1' `
@@ -470,6 +905,78 @@ Register-HTModule -Workspace 'Intune' -Category 'Porządki' -Key 'int.duplicates
         if (-not $stale.Count) { Show-HTWarning 'Zaznacz wiersze oznaczone jako «starszy - do usunięcia».'; return }
         Invoke-HTRowAction -Module $m -Name 'Usunięcie duplikatu z Intune' -Rows $stale -Danger -TypeToConfirm 'USUŃ' -Confirm 'Usunąć starsze wpisy urządzeń z Intune? Najnowszy wpis każdego komputera zostaje.' -Label { param($r) "$($r.Urządzenie) ($($r.'Numer seryjny'))" } -Action { param($r) Remove-HTIntuneDevice -Id $r.Id; 'Usunięto' } -Refresh { param($m) Invoke-HTModulePrimary $m }
     }
+}
+
+Register-HTModule -Workspace 'Intune' -Category 'Porządki' -Key 'int.gpanalytics' -Title 'Analiza zasad grupy (GPO)' -Icon 'E8A5' -Service 'Graph' `
+    -Description 'Raporty «Analiza zasad grupy» (Group Policy analytics) - GPO z Active Directory zaimportowane do Intune. Lista GPO z pliku Excel albo CSV (kolumny Nazwa, Aktywna, Id) wskazuje raporty nieaktywnych GPO do usunięcia; raporty bez dopasowania na liście nie są usuwane. Usuwane są tylko raporty w Intune - GPO w Active Directory i inne obiekty Intune zostają bez zmian (rola Intune Administrator).' -Build {
+    param($m)
+    $row = Add-HTToolbarRow -Module $m
+    Add-HTButton -Parent $row -Module $m -Text 'Pobierz raporty' -Icon 'E72C' -Primary -OnClick {
+        param($m)
+        Invoke-HTQuery -Module $m -Name 'Analiza zasad grupy' -Background -Arguments @{ List = $m.Data.GpoList } -ScriptBlock { param($a) ConvertTo-HTGpoAnalyticsRows -Reports @(Get-HTGpoAnalyticsReports) -GpoList $a.List } | Out-Null
+        $rows = @($m.Table.Rows | ForEach-Object { $_['__obj'] } | Where-Object { $_ -isnot [System.DBNull] })
+        if ($m.Data.GpoList -and $rows.Count) { Set-HTStatus -Text "Raportów: $($rows.Count) - nieaktywnych GPO (do usunięcia): $(@($rows | Where-Object { $_.__inactive }).Count), bez dopasowania na liście: $(@($rows | Where-Object { $_.'Stan wg listy' -eq 'Brak na liście GPO' }).Count)" }
+    } | Out-Null
+    Add-HTLabel -Parent $row -Hint -Text 'Podgląd: niczego nie zmienia. Żółte - raport nieaktywnej GPO, szare - GPO spoza listy (nie usuwane).' | Out-Null
+    $row2 = Add-HTToolbarRow -Module $m -Title 'Lista GPO'
+    Add-HTButton -Parent $row2 -Module $m -Text 'Wczytaj listę GPO…' -Icon 'E8E5' -ToolTip 'Excel (.xlsx) albo CSV: Nazwa, Aktywna (Tak/Nie), Id (GUID, z {} albo bez)' -OnClick {
+        param($m)
+        $path = Select-HTOpenFile -Title 'Lista GPO (Nazwa, Aktywna, Id)' -Filter 'Excel lub CSV (*.xlsx;*.csv)|*.xlsx;*.csv|Excel (*.xlsx)|*.xlsx|CSV (*.csv)|*.csv'
+        if (-not $path) { return }
+        try { $list = Import-HTGpoList -Path $path } catch { Show-HTError 'Nie wczytano listy GPO.' $_; return }
+        $m.Data.GpoList = $list
+        $m.C.ListInfo.Text = "Lista: $($list.File) - GPO: $($list.Count), nieaktywnych: $($list.Inactive)$(if ($list.Invalid.Count) { ", pominięte wiersze bez poprawnego Id: $($list.Invalid.Count)" })"
+        if ($list.Invalid.Count) { Write-Log -Message "Lista GPO $($list.File): pominięte wiersze - $(@($list.Invalid | Select-Object -First 20) -join '; ')" -Type 'Warn' }
+        Invoke-HTModulePrimary $m
+    } | Out-Null
+    Add-HTButton -Parent $row2 -Module $m -Text 'Bez listy' -Icon 'E894' -ToolTip 'Raporty bez dopasowania do listy GPO' -OnClick {
+        param($m)
+        $m.Data.GpoList = $null
+        $m.C.ListInfo.Text = 'Lista GPO: nie wczytano'
+        Invoke-HTModulePrimary $m
+    } | Out-Null
+    $m.C.ListInfo = Add-HTLabel -Parent $row2 -Hint -Text 'Lista GPO: nie wczytano'
+    $row3 = Add-HTToolbarRow -Module $m -Title 'Usuwanie raportów'
+    Add-HTButton -Parent $row3 -Module $m -Text 'Zaznacz raporty nieaktywnych GPO' -Icon 'E8B3' -OnClick {
+        param($m)
+        if (-not $m.Data.GpoList) { Show-HTWarning 'Najpierw wczytaj listę GPO (kolumny Nazwa, Aktywna, Id).'; return }
+        $count = Select-HTResultRows -Module $m -Where { param($o) [bool]$o.__inactive }
+        Show-HTToast $(if ($count) { "Zaznaczono raporty nieaktywnych GPO: $count - «Usuń zaznaczone raporty…»." } else { 'Brak raportów nieaktywnych GPO.' }) $(if ($count) { 'ok' } else { 'info' })
+    } | Out-Null
+    Add-HTButton -Parent $row3 -Module $m -Text 'Usuń zaznaczone raporty…' -Icon 'E74D' -Danger -OnClick { param($m) Remove-HTGpoAnalyticsInteractive -Module $m -Rows @(Get-HTResultSelection -Module $m) } | Out-Null
+    Add-HTLabel -Parent $row3 -Hint -Text 'Wszystkie raporty: Ctrl+A w wynikach, potem «Usuń zaznaczone raporty…».' | Out-Null
+    $m.ResultHint = 'Prawy przycisk - usunięcie raportu, kopiowanie Id GPO; GPO w Active Directory zostają bez zmian'
+    Add-HTRowAction -Module $m -Text 'Usuń raport' -Icon 'E74D' -Danger -Action { param($m, $rows) Remove-HTGpoAnalyticsInteractive -Module $m -Rows $rows }
+    Add-HTRowAction -Module $m -Text 'Kopiuj Id GPO' -Icon 'E8C8' -Action { param($m, $rows) Set-HTClipboard (@($rows | ForEach-Object { $_.'Id GPO' }) -join "`r`n"); Show-HTToast "Skopiowano: $(@($rows).Count)." 'ok' }
+    Add-HTRowAction -Module $m -Text 'Pokaż ustawienia GPO' -Icon 'E713' -Action {
+        param($m, $rows)
+        $data = @(foreach ($r in @($rows | Where-Object { $_.__reportId } | Select-Object -First 5)) {
+                $report = [PSCustomObject]@{ id = $r.__reportId; displayName = $r.Raport; groupPolicyObjectId = $r.'Id GPO' }
+                ConvertTo-HTGpoSettingRows -Report $report -Settings @(Get-HTGpoSettingMappings -ReportId $r.__reportId) -Extensions @(Get-HTGpoUnsupportedExtensions -ReportId $r.__reportId)
+            })
+        Show-HTDataViewer -Title 'Ustawienia GPO' -Description 'Obsługa w Intune według analizy Microsoftu; pełna lista wszystkich GPO: Intune > Migracja > «Ustawienia z GPO do przeniesienia».' -Data $data -ExportName 'ustawienia_gpo' -Icon 'E713'
+    }
+}
+
+function Remove-HTGpoAnalyticsInteractive {
+    # Usunięcie zaznaczonych raportów z potwierdzeniem (wpisanie USUŃ); przy wczytanej liście GPO - pominięcie raportów spoza listy i aktywnych GPO
+    param([Parameter(Mandatory)][hashtable]$Module, [AllowEmptyCollection()][object[]]$Rows = @())
+    $rows = @($Rows | Where-Object { $_ -and $_.PSObject.Properties['__reportId'] -and $_.__reportId })
+    if ($rows.Count -eq 0) { Show-HTWarning 'Zaznacz raporty w wynikach (albo «Zaznacz raporty nieaktywnych GPO»).'; return }
+    $summary = New-Object System.Collections.Generic.List[string]
+    if ($Module.Data.GpoList) {
+        $skippedMissing = @($rows | Where-Object { $_.'Stan wg listy' -eq 'Brak na liście GPO' })
+        $skippedActive = @($rows | Where-Object { -not $_.__inactive -and $_.'Stan wg listy' -ne 'Brak na liście GPO' })
+        $rows = @($rows | Where-Object { $_.__inactive })
+        if ($skippedMissing.Count) {
+            $summary.Add("Pominięte - brak na liście GPO ($($skippedMissing.Count)): $(@($skippedMissing | Select-Object -First 10 | ForEach-Object { $_.Raport }) -join ', ')$(if ($skippedMissing.Count -gt 10) { ' …' })")
+            Write-Log -Message "Analiza zasad grupy - pominięte raporty bez dopasowania na liście GPO: $(@($skippedMissing | ForEach-Object { "$($_.Raport) ($($_.'Id GPO'))" }) -join '; ')" -Type 'Info'
+        }
+        if ($skippedActive.Count) { $summary.Add("Pominięte - GPO aktywne albo o nieznanym stanie: $($skippedActive.Count)") }
+        if ($rows.Count -eq 0) { Show-HTWarning ("Wśród zaznaczonych nie ma raportów nieaktywnych GPO - nic do usunięcia.`n`n" + ($summary -join "`n")); return }
+    }
+    $summary.Add('Usuwane są tylko raporty w Intune - GPO w Active Directory zostają bez zmian. Raport można później zaimportować ponownie (kopia GPO).')
+    Invoke-HTRowAction -Module $Module -Name 'Usunięcie raportu analizy zasad grupy' -Rows $rows -Danger -TypeToConfirm 'USUŃ' -Summary $summary.ToArray() -Confirm "Usunąć raporty analizy zasad grupy z Intune ($($rows.Count))?" -Label { param($r) "$($r.Raport) ($($r.'Id GPO'))" } -Action { param($r) Remove-HTGpoAnalyticsReport -Id $r.__reportId } -Refresh { param($m) Invoke-HTModulePrimary $m }
 }
 
 Register-HTModule -Workspace 'Intune' -Category 'Porządki' -Key 'int.staleentra' -Title 'Nieaktywne urządzenia Entra ID' -Icon 'E916' -Service 'Graph' `

@@ -604,6 +604,63 @@ Register-HTSelfTest -Key 'graph.signinlog' -Name 'Logi logowań całej organizac
     return "Logowań z 24 h: interaktywnych $($interactive.Count) (do 200), nieinteraktywnych $($nonInteractive.Count) (do 100); kont: $($accounts.Count), kodów błędów: $($errors.Count); przegląd: wymaga uwagi $($stats.AttentionAccounts) kont, bez MFA $($stats.NoMfaAccounts)"
 }
 
+Register-HTSelfTest -Key 'graph.gpanalytics' -Name 'Intune: analiza zasad grupy (raporty GPO)' -Service 'Graph' -Area 'Intune' -Test {
+    try { $reports = @(Get-HTGpoAnalyticsReports) }
+    catch {
+        if ("$($_.Exception.Message)" -match '403|Forbidden|license|licencj|Intune') { Skip-HTSelfTest "Brak dostępu do Intune ($($_.Exception.Message))" }
+        throw
+    }
+    $rows = @(ConvertTo-HTGpoAnalyticsRows -Reports $reports)
+    return "Raportów analizy zasad grupy: $($rows.Count)"
+}
+
+Register-HTSelfTest -Key 'graph.migration' -Name 'Intune: stan migracji urządzeń (Entra ID, Intune, Autopilot)' -Service 'Graph' -Area 'Intune' -Test {
+    try { $src = Get-HTMigrationSourceData -WindowsOnly }
+    catch {
+        if ("$($_.Exception.Message)" -match '403|Forbidden|license|licencj|Intune') { Skip-HTSelfTest "Brak dostępu do Intune albo Autopilot ($($_.Exception.Message))" }
+        throw
+    }
+    $s = Get-HTMigrationStats -Rows @(ConvertTo-HTMigrationRows -Entra $src.Entra -Intune $src.Intune -Autopilot $src.Autopilot)
+    return "Komputerów: $($s.Computers) (hybryda: $($s.Hybrid), Entra ID: $($s.Entra)); w Intune: $($s.InIntunePct)%, w Autopilot: $($s.InAutopilotPct)%"
+}
+
+Register-HTSelfTest -Key 'graph.gposettings' -Name 'Intune: ustawienia GPO do przeniesienia' -Service 'Graph' -Area 'Intune' -Test {
+    try { $reports = @(Get-HTGpoAnalyticsReports) }
+    catch {
+        if ("$($_.Exception.Message)" -match '403|Forbidden|license|licencj|Intune') { Skip-HTSelfTest "Brak dostępu do Intune ($($_.Exception.Message))" }
+        throw
+    }
+    if (-not $reports.Count) { Skip-HTSelfTest 'Brak raportów analizy zasad grupy (import kopii GPO w Intune).' }
+    $r = $reports[0]
+    $rows = @(ConvertTo-HTGpoSettingRows -Report $r -Settings @(Get-HTGpoSettingMappings -ReportId $r.id) -Extensions @(Get-HTGpoUnsupportedExtensions -ReportId $r.id))
+    $s = Get-HTGpoSettingStats -Rows $rows
+    return "Raport «$($r.displayName)»: ustawień $($s.Settings), obsługiwanych w Intune $($s.SupportedPct)%"
+}
+
+Register-HTSelfTest -Key 'graph.intunepolicies' -Name 'Intune: profile i zasady z przypisaniami' -Service 'Graph' -Area 'Intune' -Test {
+    $rows = @(Get-HTIntunePolicyOverview -Platform 'Windows')
+    return "Zasad Windows: $($rows.Count); bez przypisań: $(@($rows | Where-Object { -not $_.Przypisano }).Count)"
+}
+
+Register-HTSelfTest -Key 'graph.devicegroups' -Name 'Intune: dynamiczne grupy urządzeń i podgląd reguły' -Service 'Graph' -Area 'Intune' -Test {
+    $groups = @(Get-HTDynamicDeviceGroups)
+    $preview = @(Get-HTDeviceGroupRulePreview -Devices @(Get-HTEntraDevicesForRules) -Options @{ WindowsOnly = $true; Join = 'ServerAd' })
+    return "Dynamicznych grup urządzeń: $($groups.Count); komputerów hybrydowych Windows: $($preview.Count)"
+}
+
+Register-HTSelfTest -Key 'graph.encryption' -Name 'Intune: gotowość szyfrowania i LAPS' -Service 'Graph' -Area 'Intune' -Test {
+    $d = Get-HTEncryptionReadinessData
+    $rows = @(ConvertTo-HTEncryptionReadinessRows -Intune $d.Intune -Entra $d.Entra -Keys $d.Keys -Laps $d.Laps -KeysError $d.KeysError -LapsError $d.LapsError)
+    $notes = @(if ($d.KeysError) { 'klucze BitLocker: brak dostępu' }; if ($d.LapsError) { 'LAPS: brak dostępu' })
+    return "Komputerów Windows: $($rows.Count); gotowych: $(@($rows | Where-Object { $_.__ready }).Count)$(if ($notes.Count) { " ($($notes -join ', '))" })"
+}
+
+Register-HTSelfTest -Key 'graph.enrollment' -Name 'Intune: rejestracja urządzeń i ESP' -Service 'Graph' -Area 'Intune' -Test {
+    if (-not (Test-HTGraphScopes -Scopes @('DeviceManagementServiceConfig.ReadWrite.All'))) { Skip-HTSelfTest 'Brak uprawnienia DeviceManagementServiceConfig (Windows Autopilot i rejestracja) w bieżącym połączeniu.' }
+    $rows = @(Get-HTEnrollmentConfigurations)
+    return "Konfiguracji rejestracji: $($rows.Count); ESP: $(@($rows | Where-Object { $_.Rodzaj -like 'Strona stanu*' }).Count)"
+}
+
 Register-HTSelfTest -Key 'graph.health' -Name 'Kondycja usług Microsoft 365' -Service 'Graph' -Area 'Organizacja' -Test {
     $rows = @(Get-HTM365ServiceHealth)
     return "Usług: $(@($rows).Count)"
@@ -1626,6 +1683,11 @@ Register-HTSelfTest -Key 'graph.w.tasks' -Name 'Członkostwo tymczasowe: dodanie
 Register-HTSelfTestExemption -Modules @('int.primary', 'int.rename', 'int.actions', 'int.wipe', 'int.updates', 'int.remediation', 'int.duplicates') -Reason 'Działa na prawdziwym urządzeniu zarządzanym w Intune (zmiana nazwy, akcje zdalne, wycofanie, czyszczenie) - urządzenia nie da się utworzyć testowo.'
 Register-HTSelfTestExemption -Modules @('int.staleentra') -Reason 'Wyłącza albo usuwa prawdziwe urządzenia z Entra ID - urządzenia testowego nie da się zarejestrować bez komputera.'
 Register-HTSelfTestExemption -Modules @('int.autopilot') -Reason 'Import wymaga skrótu sprzętowego prawdziwego komputera; zmiany dotyczą zarejestrowanych urządzeń.'
+Register-HTSelfTestExemption -Modules @('int.gpanalytics') -Reason 'Usuwa prawdziwe raporty analizy zasad grupy (import kopii GPO z Active Directory) - raportu testowego nie da się utworzyć bez kopii GPO; odczyt sprawdza test «Intune: analiza zasad grupy».'
+Register-HTSelfTestExemption -Modules @('int.mig.duplicates') -Reason 'Wyłącza starsze obiekty prawdziwych komputerów (Entra ID albo AD) - podwójnego obiektu nie da się utworzyć bez ponownej instalacji komputera; wyszukiwanie sprawdzają testy jednostkowe.'
+Register-HTSelfTestExemption -Modules @('int.mig.waves') -Reason 'Tworzy trwałą grupę dynamiczną (Entra ID P1); regułę i podgląd członków sprawdza test «Intune: dynamiczne grupy urządzeń i podgląd reguły».'
+Register-HTSelfTestExemption -Modules @('int.mig.encryption') -Reason 'Rotacja kluczy BitLocker i hasła LAPS działa na prawdziwych komputerach; odczyt sprawdza test «Intune: gotowość szyfrowania i LAPS».'
+Register-HTSelfTestExemption -Modules @('int.mig.wave') -Reason 'Autopilot Reset, Fresh Start i czyszczenie usuwają dane prawdziwych komputerów - urządzenia testowego nie da się zarejestrować bez komputera.'
 Register-HTSelfTestExemption -Modules @('sec.signins', 'sec.signinlog') -Reason 'Blokada logowania dotyczy kont z logowań (prawdziwi użytkownicy); blokadę i unieważnienie sesji sprawdza test zapisu konta testowego, odczyt i wnioski - test «Logi logowań».'
 Register-HTSelfTestExemption -Modules @('sec.risky') -Reason 'Wymaga konta oznaczonego przez Entra ID Protection jako ryzykowne - nie da się go wywołać testowo.'
 Register-HTSelfTestExemption -Modules @('sec.alerts', 'sec.incidents') -Reason 'Wymaga alertu albo incydentu Microsoft Defender; izolacja z alertu odcina prawdziwe urządzenie.'
