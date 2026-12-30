@@ -1092,3 +1092,48 @@ Describe "Intune: ustawienia z GPO do przeniesienia" {
         Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -like '*/r1/unsupportedGroupPolicyExtensions' -and $Beta }
     }
 }
+
+Describe "Intune: profile i zasady (przypisania i wyniki)" {
+    It "wiersz zasady: przypisane i wykluczone grupy, wszystkie urządzenia, wyniki, wyróżnienia" {
+        $policy = [PSCustomObject]@{
+            id = 'p1'; displayName = 'Wi-Fi biuro'; '@odata.type' = '#microsoft.graph.windows10WiFiConfiguration'; lastModifiedDateTime = '2026-12-01T10:00:00Z'
+            assignments = @(
+                [PSCustomObject]@{ target = [PSCustomObject]@{ '@odata.type' = '#microsoft.graph.groupAssignmentTarget'; groupId = 'g1' } }
+                [PSCustomObject]@{ target = [PSCustomObject]@{ '@odata.type' = '#microsoft.graph.exclusionGroupAssignmentTarget'; groupId = 'g2' } }
+                [PSCustomObject]@{ target = [PSCustomObject]@{ '@odata.type' = '#microsoft.graph.allDevicesAssignmentTarget' } }
+            )
+        }
+        $status = [PSCustomObject]@{ successCount = 40; errorCount = 2; failedCount = 1; conflictCount = 0; pendingCount = 3; notApplicableCount = 5 }
+        $row = ConvertTo-HTIntunePolicyRow -Policy $policy -Kind 'Profil konfiguracji' -GroupNames @{ g1 = 'Komputery - fala 1'; g2 = 'Serwery' } -Status $status -Base 'deviceManagement/deviceConfigurations'
+        $row.Platforma | Should -Be 'Windows'
+        $row.Przypisano | Should -Be 'Komputery - fala 1, Wszystkie urządzenia'
+        $row.Wykluczono | Should -Be 'Serwery'
+        $row.Sukces | Should -Be 40
+        $row.Błąd | Should -Be 3
+        $row.__flag | Should -Be 'warn'
+        $status.conflictCount = 2
+        (ConvertTo-HTIntunePolicyRow -Policy $policy -Kind 'x' -Status $status).__flag | Should -Be 'crit'
+        $catalog = [PSCustomObject]@{ id = 'c1'; name = 'BitLocker (katalog)'; platforms = 'windows10'; assignments = @() }
+        $c = ConvertTo-HTIntunePolicyRow -Policy $catalog -Kind 'Katalog ustawień' -NameProperty 'name'
+        $c.Nazwa | Should -Be 'BitLocker (katalog)'
+        $c.Platforma | Should -Be 'Windows'
+        $c.Sukces | Should -BeNullOrEmpty
+        $c.__flag | Should -Be 'muted'
+    }
+    It "przegląd: wszystkie źródła zasad, filtr platformy, nazwy grup i wyniki w zapytaniu zbiorczym" {
+        function global:Resolve-HTDirectoryObjectNames { param([string[]]$Ids) }
+        Mock -ModuleName GraphAPIIntune Write-Progress { }
+        Mock -ModuleName GraphAPIIntune Resolve-HTDirectoryObjectNames { @{ g1 = 'Fala 1' } }
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphBatch { @{ '0' = @{ Status = 200; Body = [PSCustomObject]@{ successCount = 5; errorCount = 0; conflictCount = 0 } } } }
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest {
+            if ($Uri -like 'deviceManagement/deviceConfigurations*') { return @([PSCustomObject]@{ id = 'p1'; displayName = 'Win'; '@odata.type' = '#microsoft.graph.windows10GeneralConfiguration'; assignments = @([PSCustomObject]@{ target = [PSCustomObject]@{ '@odata.type' = '#microsoft.graph.groupAssignmentTarget'; groupId = 'g1' } }) }, [PSCustomObject]@{ id = 'p2'; displayName = 'iPhone'; '@odata.type' = '#microsoft.graph.iosGeneralDeviceConfiguration'; assignments = @() }) }
+            return @()
+        }
+        try { $rows = @(Get-HTIntunePolicyOverview -Platform 'Windows') } finally { Remove-Item Function:\global:Resolve-HTDirectoryObjectNames -ErrorAction SilentlyContinue }
+        $rows.Count | Should -Be 1
+        $rows[0].Przypisano | Should -Be 'Fala 1'
+        $rows[0].Sukces | Should -Be 5
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -ParameterFilter { $Uri -like 'deviceManagement/configurationPolicies*' -and $Beta }
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphBatch -Times 1 -Exactly -ParameterFilter { $Requests[0].Url -eq 'deviceManagement/deviceConfigurations/p1/deviceStatusOverview' }
+    }
+}

@@ -963,3 +963,113 @@ function Get-HTGpoSettingStats {
     }
 }
 #endregion
+
+#region Migracja: profile i zasady Intune (przypisania i wyniki)
+# Źródła zasad: rodzaj, adres (z przypisaniami), API beta, przegląd stanu urządzeń (gdy Intune go udostępnia), pole nazwy
+$script:IntunePolicySources = @(
+    @{ Kind = 'Profil konfiguracji'; Uri = 'deviceManagement/deviceConfigurations?$expand=assignments'; Base = 'deviceManagement/deviceConfigurations'; Beta = $false; Status = $true; Name = 'displayName' }
+    @{ Kind = 'Katalog ustawień'; Uri = 'deviceManagement/configurationPolicies?$expand=assignments&$top=100'; Base = 'deviceManagement/configurationPolicies'; Beta = $true; Status = $false; Name = 'name' }
+    @{ Kind = 'Szablon administracyjny (ADMX)'; Uri = 'deviceManagement/groupPolicyConfigurations?$expand=assignments'; Base = 'deviceManagement/groupPolicyConfigurations'; Beta = $true; Status = $false; Name = 'displayName' }
+    @{ Kind = 'Zasady zgodności'; Uri = 'deviceManagement/deviceCompliancePolicies?$expand=assignments'; Base = 'deviceManagement/deviceCompliancePolicies'; Beta = $false; Status = $true; Name = 'displayName' }
+    @{ Kind = 'Skrypt PowerShell'; Uri = 'deviceManagement/deviceManagementScripts?$expand=assignments'; Base = 'deviceManagement/deviceManagementScripts'; Beta = $true; Status = $false; Name = 'displayName' }
+)
+
+# Platforma zasady z typu (@odata.type) albo pola platforms (katalog ustawień)
+function Get-HTIntunePolicyPlatform {
+    param($Policy)
+    $text = "$($Policy.platforms) $($Policy.'@odata.type')".ToLowerInvariant()
+    if ($text -match 'windows|win10|win32|grouppolicy') { return 'Windows' }
+    if ($text -match 'macos|osx') { return 'macOS' }
+    if ($text -match 'ios') { return 'iOS/iPadOS' }
+    if ($text -match 'android') { return 'Android' }
+    if ($Policy.PSObject.Properties['scriptContent'] -or "$($Policy.'@odata.type')" -match 'deviceManagementScript') { return 'Windows' }
+    return ''
+}
+
+function ConvertTo-HTIntunePolicyRow {
+    <#
+        Wiersz zasady: rodzaj, nazwa, platforma, przypisane i wykluczone grupy (nazwy z -GroupNames), wyniki urządzeń
+        (sukces, błąd, konflikt, oczekuje, nie dotyczy - gdy dostępne). Wyróżnione: konflikty (czerwone), błędy (żółte),
+        brak przypisań (szare).
+    #>
+    param([Parameter(Mandatory)]$Policy, [Parameter(Mandatory)][string]$Kind, [string]$NameProperty = 'displayName', [hashtable]$GroupNames = @{}, $Status = $null, [string]$Base = '', [bool]$Beta = $false)
+    $included = New-Object System.Collections.Generic.List[string]
+    $excluded = New-Object System.Collections.Generic.List[string]
+    foreach ($a in @($Policy.assignments)) {
+        $t = $a.target
+        $type = [string]$t.'@odata.type'
+        $name = if ($t.groupId) { if ($GroupNames.ContainsKey([string]$t.groupId)) { $GroupNames[[string]$t.groupId] } else { [string]$t.groupId } } else { '' }
+        switch -Wildcard ($type) {
+            '*exclusionGroupAssignmentTarget' { $excluded.Add($name) }
+            '*allDevicesAssignmentTarget' { $included.Add('Wszystkie urządzenia') }
+            '*allLicensedUsersAssignmentTarget' { $included.Add('Wszyscy użytkownicy') }
+            default { if ($name) { $included.Add($name) } }
+        }
+    }
+    $count = { param($n) if ($Status -and $null -ne $Status.$n) { [int]$Status.$n } else { $null } }
+    $errors = (& $count 'errorCount') + (& $count 'failedCount')
+    $conflicts = & $count 'conflictCount'
+    [PSCustomObject]@{
+        Rodzaj         = $Kind
+        Nazwa          = [string]$Policy.$NameProperty
+        Platforma      = Get-HTIntunePolicyPlatform $Policy
+        Przypisano     = ($included -join ', ')
+        Wykluczono     = ($excluded -join ', ')
+        Sukces         = & $count 'successCount'
+        Błąd           = $(if ($Status) { $errors } else { $null })
+        Konflikt       = $conflicts
+        Oczekuje       = & $count 'pendingCount'
+        'Nie dotyczy'  = & $count 'notApplicableCount'
+        Zmieniono      = $Policy.lastModifiedDateTime
+        __policyId     = [string]$Policy.id
+        __base         = $Base
+        __beta         = $Beta
+        __flag         = $(if ($conflicts) { 'crit' } elseif ($errors) { 'warn' } elseif ($included.Count -eq 0) { 'muted' } else { '' })
+    }
+}
+
+function Get-HTIntunePolicyOverview {
+    <#
+        Wszystkie profile i zasady Intune z przypisaniami (nazwy grup) i wynikami urządzeń dla profili konfiguracji i zasad
+        zgodności (deviceStatusOverview w zapytaniach zbiorczych). -Platform: tylko zasady tej platformy (np. Windows).
+    #>
+    param([string]$Platform = '')
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($src in $script:IntunePolicySources) {
+        Write-Progress -Activity 'Profile i zasady' -Status $src.Kind
+        $policies = @()
+        try { $policies = @(Invoke-HTGraphRequest -Uri $src.Uri -Beta:$src.Beta -All) }
+        catch { Write-Log -Message "Profile i zasady - $($src.Kind): $($_.Exception.Message)" -Type 'Warn'; continue }
+        foreach ($p in $policies) { $items.Add(@{ Source = $src; Policy = $p }) }
+    }
+    if ($Platform) { $items = @($items | Where-Object { (Get-HTIntunePolicyPlatform $_.Policy) -eq $Platform }) }
+    $groupIds = @($items | ForEach-Object { foreach ($a in @($_.Policy.assignments)) { [string]$a.target.groupId } } | Where-Object { $_ } | Select-Object -Unique)
+    $names = if ($groupIds.Count -and (Get-Command -Name Resolve-HTDirectoryObjectNames -ErrorAction Ignore)) { Resolve-HTDirectoryObjectNames -Ids $groupIds } else { @{} }
+    $requests = @(for ($i = 0; $i -lt $items.Count; $i++) { if ($items[$i].Source.Status) { @{ Id = [string]$i; Url = "$($items[$i].Source.Base)/$($items[$i].Policy.id)/deviceStatusOverview" } } })
+    $statuses = if ($requests.Count) { Write-Progress -Activity 'Profile i zasady' -Status 'wyniki urządzeń'; Invoke-HTGraphBatch -Requests $requests } else { @{} }
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        $it = $items[$i]
+        $status = if ($statuses.ContainsKey([string]$i) -and $statuses[[string]$i].Status -lt 300) { $statuses[[string]$i].Body } else { $null }
+        ConvertTo-HTIntunePolicyRow -Policy $it.Policy -Kind $it.Source.Kind -NameProperty $it.Source.Name -GroupNames $names -Status $status -Base $it.Source.Base -Beta $it.Source.Beta
+    }
+}
+
+# Urządzenia z wynikiem zasady (profil konfiguracji, zasady zgodności): -State problems / error / conflict / pending / success / all
+function Get-HTIntunePolicyDeviceStatuses {
+    param([Parameter(Mandatory)][string]$Base, [Parameter(Mandatory)][string]$PolicyId, [string]$State = 'all')
+    $statuses = @(Invoke-HTGraphRequest -Uri "$Base/$PolicyId/deviceStatuses" -All)
+    foreach ($s in $statuses) {
+        # -State problems: błąd, niepowodzenie, konflikt, niezgodność
+        if ($State -eq 'problems') { if ("$($s.status)" -notin 'error', 'failed', 'conflict', 'nonCompliant', 'noncompliant') { continue } }
+        elseif ($State -ne 'all' -and "$($s.status)" -ne $State) { continue }
+        [PSCustomObject]@{
+            Urządzenie   = $s.deviceDisplayName
+            Użytkownik   = $s.userPrincipalName
+            Stan         = $s.status
+            'Raport z'   = $s.lastReportedDateTime
+            Model        = $s.deviceModel
+            __flag       = $(if ("$($s.status)" -eq 'conflict') { 'crit' } elseif ("$($s.status)" -in 'error', 'failed', 'nonCompliant') { 'warn' } else { '' })
+        }
+    }
+}
+#endregion

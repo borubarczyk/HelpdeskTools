@@ -126,6 +126,42 @@ Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.gposett
     } | Out-Null
     Add-HTLabel -Parent $row -Hint -Text 'Żółte - nieobsługiwane (szukaj zamiennika: skrypt, aplikacja, zasada w katalogu ustawień), szare - przestarzałe. Eksport do Excela - plan migracji.' | Out-Null
 }
+
+Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.policies' -Title 'Profile i zasady Intune' -Icon 'E713' -Service 'Graph' `
+    -Description 'Wszystkie profile konfiguracji, katalog ustawień, szablony administracyjne (ADMX), zasady zgodności i skrypty PowerShell: platforma, przypisane i wykluczone grupy, wyniki urządzeń (sukces, błąd, konflikt, oczekuje). Czerwone - konflikty, żółte - błędy, szare - bez przypisań. Co dostaje konkretny komputer: Urządzenie > «Zgodność i zasady».' -Build {
+    param($m)
+    foreach ($t in @(@('total', 'Zasady', 'E713'), @('unassigned', 'Bez przypisań', 'E711'), @('errors', 'Z błędami', 'E7BA'), @('conflicts', 'Z konfliktami', 'EA39'))) {
+        Add-HTStatTile -Module $m -Key $t[0] -Label $t[1] -Icon $t[2] | Out-Null
+    }
+    $row = Add-HTToolbarRow -Module $m
+    Add-HTLabel -Parent $row -Text 'Platforma:' | Out-Null
+    $m.C.Platform = Add-HTComboBox -Parent $row -Items @('Windows', 'Wszystkie', 'macOS', 'iOS/iPadOS', 'Android') -Width 140
+    Add-HTButton -Parent $row -Module $m -Text 'Pobierz zasady' -Icon 'E72C' -Primary -OnClick {
+        param($m)
+        $platform = [string]$m.C.Platform.SelectedItem
+        if ($platform -eq 'Wszystkie') { $platform = '' }
+        $count = Invoke-HTQuery -Module $m -Name 'Profile i zasady Intune' -Background -Arguments @{ Platform = $platform } -ScriptBlock { param($a) Get-HTIntunePolicyOverview -Platform $a.Platform | Sort-Object Rodzaj, Nazwa }
+        $rows = @($m.Table.Rows | ForEach-Object { $_['__obj'] } | Where-Object { $_ -isnot [System.DBNull] })
+        Set-HTStatTile -Module $m -Key 'total' -Value ([string]$rows.Count)
+        $unassigned = @($rows | Where-Object { -not $_.Przypisano }).Count
+        $errors = @($rows | Where-Object { $_.Błąd }).Count
+        $conflicts = @($rows | Where-Object { $_.Konflikt }).Count
+        Set-HTStatTile -Module $m -Key 'unassigned' -Value ([string]$unassigned) -Tone $(if ($unassigned) { 'off' } else { 'ok' })
+        Set-HTStatTile -Module $m -Key 'errors' -Value ([string]$errors) -Tone $(if ($errors) { 'warn' } else { 'ok' })
+        Set-HTStatTile -Module $m -Key 'conflicts' -Value ([string]$conflicts) -Tone $(if ($conflicts) { 'crit' } else { 'ok' })
+    } | Out-Null
+    Add-HTLabel -Parent $row -Hint -Text 'Wyniki urządzeń - dla profili konfiguracji i zasad zgodności; prawy przycisk - urządzenia z błędem lub konfliktem.' | Out-Null
+    $showDevices = {
+        param($m, $rows, [string]$State)
+        $rows = @($rows | Where-Object { $_.__base -in 'deviceManagement/deviceConfigurations', 'deviceManagement/deviceCompliancePolicies' })
+        if (-not $rows.Count) { Show-HTWarning 'Wyniki urządzeń są dostępne dla profili konfiguracji i zasad zgodności (rodzaj w pierwszej kolumnie).'; return }
+        $data = @(foreach ($r in @($rows | Select-Object -First 5)) { Get-HTIntunePolicyDeviceStatuses -Base $r.__base -PolicyId $r.__policyId -State $State | ForEach-Object { $_ | Add-Member -NotePropertyName Zasada -NotePropertyValue $r.Nazwa -PassThru } })
+        Show-HTDataViewer -Title $(if ($State -eq 'all') { 'Urządzenia zasady' } else { 'Urządzenia z błędem lub konfliktem' }) -Data $data -ExportName 'urzadzenia_zasady' -Icon 'E7F8'
+    }
+    $m.Data.ShowDevices = $showDevices
+    Add-HTRowAction -Module $m -Text 'Urządzenia z błędem lub konfliktem' -Icon 'E7BA' -Action { param($m, $rows) & $m.Data.ShowDevices $m $rows 'problems' }
+    Add-HTRowAction -Module $m -Text 'Wszystkie urządzenia zasady' -Icon 'E7F8' -Action { param($m, $rows) & $m.Data.ShowDevices $m $rows 'all' }
+}
 #endregion
 
 #region Urządzenie
