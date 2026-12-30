@@ -205,6 +205,7 @@
     "Brak połączenia": "Not connected",
     "Brak połączenia z Exchange Online - kroki pocztowe zostaną pominięte. Kontynuować?": "No connection to Exchange Online - mail steps will be skipped. Continue?",
     "Brak profili - «Dodaj profil…» albo «Import z CSV…»": "No profiles - \"Add profile…\" or \"Import from CSV…\"",
+    "Brak profili - «Dodaj profil…» albo «Import z pliku…»": "No profiles - \"Add profile…\" or \"Import from file…\"",
     "Brak profili do eksportu.": "No profiles to export.",
     "Brak synchronizacji od (dni):": "Not synchronized for (days):",
     "Brak ulubionych - prawy przycisk na module w nawigacji > «Dodaj do ulubionych». Ulubione są też na początku palety Ctrl+K.": "No favorites - right-click a module in the navigation > \"Add to favorites\". Favorites are also at the top of the Ctrl+K palette.",

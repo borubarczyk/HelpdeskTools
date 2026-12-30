@@ -357,7 +357,12 @@ function New-HTMainWindow {
     $c.txtVersion.Text = "v$($Global:AppVersion)"
     $c.txtUser.Text = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { [string]$env:USERNAME }
     if ($Global:AppIconPath -and (Test-Path $Global:AppIconPath)) {
-        try { $w.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create((New-Object System.Uri $Global:AppIconPath)) } catch { Write-Verbose $_ }
+        # Ikona wczytana do pamięci - plik nie zostaje otwarty (aktualizacja programu może go nadpisać)
+        try {
+            $iconStream = New-Object System.IO.MemoryStream (, [System.IO.File]::ReadAllBytes($Global:AppIconPath))
+            $w.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create($iconStream, [System.Windows.Media.Imaging.BitmapCreateOptions]::None, [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad)
+        }
+        catch { Write-Verbose $_ }
     }
     foreach ($def in $script:ConnectionDefs) {
         if ($def.OnPremises -and -not $Global:ShowOnPremises) { continue }

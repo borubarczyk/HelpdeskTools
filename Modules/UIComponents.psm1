@@ -8027,7 +8027,7 @@ function Show-HTWindowsNotification {
         $n = $script:Notify
         if (-not $n.Icon) {
             $icon = New-Object System.Windows.Forms.NotifyIcon
-            $icon.Icon = if ($Global:AppIconPath -and (Test-Path -LiteralPath $Global:AppIconPath)) { New-Object System.Drawing.Icon($Global:AppIconPath) } else { [System.Drawing.SystemIcons]::Information }
+            $icon.Icon = if ($Global:AppIconPath -and (Test-Path -LiteralPath $Global:AppIconPath)) { New-Object System.Drawing.Icon((New-Object System.IO.MemoryStream (, [System.IO.File]::ReadAllBytes($Global:AppIconPath)))) } else { [System.Drawing.SystemIcons]::Information }
             $icon.Text = 'Helpdesk Tools'
             $icon.add_BalloonTipClicked({ try { $w = $script:UI.Window; if ($w) { if ($w.WindowState -eq 'Minimized') { $w.WindowState = 'Normal' }; [void]$w.Activate() } } catch { Write-Verbose $_ } })
             $icon.add_Click({ try { $w = $script:UI.Window; if ($w) { [void]$w.Activate() } } catch { Write-Verbose $_ } })

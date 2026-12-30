@@ -232,6 +232,44 @@ function Test-HTUpdateAvailable {
     return $result
 }
 
+function Copy-HTUpdateFiles {
+    <#
+        Kopiowanie plików nowej wersji do katalogu programu. Plik używany przez działający program (np. ikona, biblioteka) nie
+        przerywa aktualizacji: gdy ma inną treść, trafia obok jako «<plik>.htupdate» i zostaje podmieniony przy następnym
+        uruchomieniu (Complete-HTPendingUpdate). Zwraca ścieżki względne plików odłożonych na później.
+    #>
+    param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Destination)
+    $source = (Resolve-Path -LiteralPath $Source).ProviderPath.TrimEnd('\', '/')
+    $pending = New-Object System.Collections.Generic.List[string]
+    foreach ($file in @(Get-ChildItem -LiteralPath $source -Recurse -File -Force)) {
+        $relative = $file.FullName.Substring($source.Length).TrimStart('\', '/')
+        $target = Join-Path $Destination $relative
+        $dir = Split-Path -Parent $target
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        try { Copy-Item -LiteralPath $file.FullName -Destination $target -Force -ErrorAction Stop }
+        catch {
+            if (-not (Test-Path -LiteralPath $target)) { throw }
+            $same = $false
+            try { $same = (Get-FileHash -LiteralPath $file.FullName -ErrorAction Stop).Hash -eq (Get-FileHash -LiteralPath $target -ErrorAction Stop).Hash } catch { $same = $false }
+            if ($same) { continue }
+            Copy-Item -LiteralPath $file.FullName -Destination "$target.htupdate" -Force -ErrorAction Stop
+            $pending.Add($relative)
+        }
+    }
+    return $pending.ToArray()
+}
+
+function Complete-HTPendingUpdate {
+    # Start programu: pliki odłożone przez aktualizację («<plik>.htupdate») zastępują stare, zanim program je otworzy
+    param([Parameter(Mandatory)][string]$Directory)
+    $done = New-Object System.Collections.Generic.List[string]
+    foreach ($file in @(Get-ChildItem -LiteralPath $Directory -Recurse -File -Filter '*.htupdate' -Force -ErrorAction SilentlyContinue)) {
+        $target = $file.FullName.Substring(0, $file.FullName.Length - '.htupdate'.Length)
+        try { Move-Item -LiteralPath $file.FullName -Destination $target -Force -ErrorAction Stop; $done.Add($target) } catch { Write-Verbose "Aktualizacja $($target): $_" }
+    }
+    return $done.ToArray()
+}
+
 function Install-HTUpdate {
     <#
         Pobiera gałąź repozytorium (zip), zapisuje kopię bieżącej wersji w %LOCALAPPDATA%\HelpdeskTools\Kopie i nadpisuje pliki
@@ -255,7 +293,8 @@ function Install-HTUpdate {
         if (-not (Test-Path -LiteralPath $backupDir)) { New-Item -ItemType Directory -Path $backupDir -Force | Out-Null }
         $backup = Join-Path $backupDir ("HelpdeskTools_{0}_{1:yyyyMMdd_HHmmss}.zip" -f $Global:AppVersion, (Get-Date))
         Compress-Archive -Path (Join-Path $TargetDirectory '*') -DestinationPath $backup -Force
-        Copy-Item -Path (Join-Path $root.FullName '*') -Destination $TargetDirectory -Recurse -Force
+        $pending = @(Copy-HTUpdateFiles -Source $root.FullName -Destination $TargetDirectory)
+        if ($pending.Count) { Write-Log -Message "Pliki używane przez działający program zostaną podmienione przy następnym uruchomieniu: $($pending -join ', ')" -Type 'Info' }
         Write-Log -Message "Zaktualizowano program z $Repository ($Branch). Kopia poprzedniej wersji: $backup" -Type 'Info'
         return $backup
     }

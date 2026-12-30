@@ -39,7 +39,7 @@ pwsh -File .\HelpdeskTools.ps1
 
 Przy pierwszym uruchomieniu program prosi o ustawienie **PIN-u** (4-8 cyfr) - będzie wymagany przy każdym uruchomieniu.
 
-**Skrót na pulpicie bez okna konsoli**: Ustawienia > Aplikacja > «Skrót na pulpicie» (uruchamia program jako administrator z parametrem `-HideConsole`). **Podpisywanie skryptów** (zasada `AllSigned`): Ustawienia > Aplikacja > «Podpisz skrypty» - certyfikatem z magazynu użytkownika albo nowym certyfikatem z podpisem własnym. **Aktualizacja**: program sprawdza przy starcie nową wersję w repozytorium GitHub (Ustawienia > Aktualizacje) i instaluje ją jednym kliknięciem (Ctrl+K > «Aktualizuj program»), z kopią poprzedniej wersji w `%LOCALAPPDATA%\HelpdeskTools\Kopie`.
+**Skrót na pulpicie bez okna konsoli**: Ustawienia > Aplikacja > «Skrót na pulpicie» (uruchamia program jako administrator z parametrem `-HideConsole`). **Podpisywanie skryptów** (zasada `AllSigned`): Ustawienia > Aplikacja > «Podpisz skrypty» - certyfikatem z magazynu użytkownika albo nowym certyfikatem z podpisem własnym. **Aktualizacja**: program sprawdza przy starcie nową wersję w repozytorium GitHub (Ustawienia > Aktualizacje) i instaluje ją jednym kliknięciem (Ctrl+K > «Aktualizuj program»), z kopią poprzedniej wersji w `%LOCALAPPDATA%\HelpdeskTools\Kopie`; plik używany akurat przez działający program trafia obok jako `<plik>.htupdate` i jest podmieniany przy następnym uruchomieniu (bez błędu «plik jest używany przez inny proces»).
 
 Pliki programu (jak w Domain Ops):
 

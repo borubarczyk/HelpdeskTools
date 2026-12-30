@@ -146,6 +146,9 @@ foreach ($moduleName in $moduleNames) {
     }
 }
 
+# Pliki odłożone przez ostatnią aktualizację (były wtedy używane, np. ikona) - podmiana, zanim program je otworzy
+$pendingUpdated = @(try { Complete-HTPendingUpdate -Directory $PSScriptRoot } catch { Write-Verbose $_ })
+
 # Język interfejsu (słownik Lang/<język>.json) - przed zbudowaniem okien
 $Global:HTLanguage = Initialize-HTLocalization -Language $Global:HTLanguage
 
@@ -153,6 +156,7 @@ $Global:HTLanguage = Initialize-HTLocalization -Language $Global:HTLanguage
 Register-HTLogSink -ScriptBlock { param($entry) Add-HTLogItem -Entry $entry }
 Remove-HTOldLogs -Days 30
 Write-Log -Message "Uruchamianie Helpdesk Tools $($Global:AppVersion) (PowerShell $($PSVersionTable.PSVersion))" -Type "Info"
+if ($pendingUpdated.Count) { Write-Log -Message "Dokończono aktualizację - podmieniono pliki: $(@($pendingUpdated | ForEach-Object { Split-Path $_ -Leaf }) -join ', ')" -Type "Info" }
 # Moduły PowerShell w OneDrive bez lokalnej kopii plików (OneDrive nie działa) - folder pomijany w tej sesji
 try { Repair-HTModulePath | Out-Null } catch { Write-Log -Message "Sprawdzenie folderów modułów: $($_.Exception.Message)" -Type "Warn" }
 

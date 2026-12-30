@@ -22,7 +22,7 @@ $firstArgCommands = @('Show-HTToast', 'Show-HTWarning', 'Show-HTError', 'Show-HT
 $hashKeys = @('Label', 'Hint', 'Text', 'Description', 'Title', 'ToolTip', 'Placeholder', 'Prompt', 'OkText', 'Tip')
 # Dziennik, historia operacji i autotest - dane (zostają po polsku), nie etykiety interfejsu
 $skipCommands = @('Write-Log', 'Write-HTDebug', 'Write-Verbose', 'Write-Warning', 'Write-Host', 'Register-HTSelfTest', 'Invoke-HTSelfTestStep', 'Add-HTSelfTestCleanup', 'Add-HTOperationRecord', 'Register-HTUndo', 'Assert-HTSelfTest', 'Skip-HTSelfTest')
-$assignProps = @('Text', 'ToolTip', 'Content', 'Header', 'Title', 'Tag', 'ResultHint')
+$assignProps = @('Text', 'ToolTip', 'Content', 'Header', 'Title', 'Tag', 'ResultHint', 'EmptyText')
 $texts = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
 
 function Add-HTCandidate {
