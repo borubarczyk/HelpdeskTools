@@ -46,10 +46,10 @@ Register-HTModule -Workspace 'Exchange' -Category 'Skrzynka' -Key 'exo.details' 
     param($m)
     $row = Add-HTToolbarRow -Module $m
     Add-HTLabel -Parent $row -Text 'Widok' | Out-Null
-    $m.C.View = Add-HTComboBox -Parent $row -Items @('Pola (wiersz = pole)', 'Skrzynki (wiersz = skrzynka)') -Width 220
+    $m.C.View = Add-HTComboBox -Parent $row -Items @('Automatycznie (1 obiekt - pola, więcej - wiersz = obiekt)', 'Pola (wiersz = pole)', 'Skrzynki (wiersz = skrzynka)') -Width 300
     Add-HTButton -Parent $row -Module $m -Text 'Pokaż szczegóły' -Icon 'E8A1' -Primary -OnClick {
         param($m)
-        if ($m.C.View.SelectedIndex -eq 1) {
+        if (Test-HTSummaryView -Module $m) {
             $m.ResultHint = 'Dwuklik na skrzynce - wszystkie szczegóły'
             Invoke-HTTargetQuery -Module $m -Name 'Zestawienie skrzynek' -Label { param($t) Get-HTMailboxLabel $t } -Action { param($t) ConvertTo-HTMailboxSummaryRow -Detail (Get-HTMailboxDetail -Identity $t.PrimarySmtpAddress) }
         }

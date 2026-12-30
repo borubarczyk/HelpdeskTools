@@ -24,6 +24,9 @@ $script:DefaultGraphScopes = @(
     "ServiceMessage.Read.All"
 )
 
+# Domyślne uprawnienia Microsoft Graph (bez dopisanych przez funkcje wymagające więcej)
+function Get-HTDefaultGraphScopes { return @($script:DefaultGraphScopes) }
+
 # Zwraca domyślną konfigurację
 function Get-HTDefaultConfig {
     return [ordered]@{
@@ -82,6 +85,14 @@ function Get-HTDefaultConfig {
         ShowSystemMailboxes       = $false
         ExchangeInBackground      = $true
         SharePointInBackground    = $true
+        # Logowanie do Microsoft 365 i Exchange Online: Browser (przeglądarka) albo Wam (okno logowania Windows)
+        LoginMethod               = "Browser"
+        # Własna aplikacja Entra ID do logowania Microsoft Graph w karcie przeglądarki (moduł Graph 2.34+ z aplikacją domyślną
+        # loguje w przeglądarce tylko kodem); tenant aplikacji - dla aplikacji jednodostępnej
+        GraphClientId             = ""
+        GraphClientTenantId       = ""
+        # Wybór przełączników rodzaju nad listami obiektów (np. tylko konta organizacji)
+        PanelFilters              = @{}
         # Foldery modułów PowerShell w OneDrive pomijane, gdy pliki są tylko w chmurze, a OneDrive nie działa
         SkippedModulePaths        = @()
         ConfigVersion             = $script:ConfigVersion
@@ -273,6 +284,9 @@ function Apply-HTConfig {
     $Global:ExchangeInBackground = $(if ($null -eq $Config.ExchangeInBackground) { $true } else { [bool]$Config.ExchangeInBackground })
     $Global:SharePointInBackground = $(if ($null -eq $Config.SharePointInBackground) { $true } else { [bool]$Config.SharePointInBackground })
     $Global:DebugLogging = [bool]$Config.DebugLogging
+    $Global:LoginMethod = if ("$($Config.LoginMethod)" -eq 'Wam') { 'Wam' } else { 'Browser' }
+    $Global:GraphClientId = ([string]$Config.GraphClientId).Trim()
+    $Global:GraphClientTenantId = ([string]$Config.GraphClientTenantId).Trim()
 
     if ($Global:PasswordDefaultLength -lt 8 -or $Global:PasswordDefaultLength -gt 64) { $Global:PasswordDefaultLength = 12 }
     if ($Global:GraphScopes.Count -eq 0) { $Global:GraphScopes = $script:DefaultGraphScopes }

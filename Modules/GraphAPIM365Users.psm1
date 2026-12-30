@@ -174,6 +174,50 @@ function Get-HTM365UserDetail {
     }
 }
 
+<#
+    Zestawienie kont (konto = wiersz) ze szczegółów Get-HTM365UserDetail - porównanie wielu kont zamiast «wiersz = pole»
+    (130 kont × kilkadziesiąt pól). __detail - pełne szczegóły do okna po dwukliku.
+#>
+function ConvertTo-HTM365UserSummaryRow {
+    param ([Parameter(Mandatory)][System.Collections.IDictionary]$Detail)
+    $section = {
+        param([string]$Prefix)
+        $key = @($Detail.Keys | Where-Object { "$_" -like "$Prefix*" })[0]
+        if ($key -and $Detail[$key] -is [System.Collections.IDictionary]) { return $Detail[$key] }
+        return @{}
+    }
+    $contact = & $section 'Kontakt'
+    $account = & $section 'Konto'
+    $licenses = @((& $section 'Licencje').Values | ForEach-Object { $_ } | Where-Object { $_ })
+    $methods = @((& $section 'Metody MFA').Values | ForEach-Object { $_ } | Where-Object { $_ -and "$_" -notmatch '^\(brak' })
+    $groups = @((& $section 'Grupy').Values | ForEach-Object { $_ } | Where-Object { $_ -and "$_" -notmatch '^\(brak' })
+    $mfa = @($methods | Where-Object { "$_" -notmatch '^(Hasło|Password)\b' })
+    $friendly = Get-Command -Name Get-HTSkuFriendlyName -ErrorAction Ignore
+    $enabled = [bool]$Detail['Konto włączone']
+    return [PSCustomObject]@{
+        Konto                   = $Detail['Nazwa wyświetlana']
+        UPN                     = $Detail['UPN']
+        'E-mail'                = $Detail['E-mail']
+        Włączone                = $enabled
+        Typ                     = $Detail['Typ']
+        Stanowisko              = $Detail['Stanowisko']
+        Dział                   = $Detail['Dział']
+        Firma                   = $contact['Firma']
+        Przełożony              = $Detail['Przełożony']
+        'Telefon komórkowy'     = $contact['Telefon komórkowy']
+        'Lokalizacja użycia'    = $contact['Lokalizacja użycia']
+        Utworzono               = $account['Utworzono']
+        'Ostatnie logowanie'    = $account['Ostatnie logowanie']
+        'Ostatnia zmiana hasła' = $account['Ostatnia zmiana hasła']
+        'Synchronizacja z AD'   = $account['Synchronizacja z AD']
+        Licencje                = (@($licenses | ForEach-Object { if ($friendly) { Get-HTSkuFriendlyName "$_" } else { "$_" } }) -join ', ')
+        'Metody MFA'            = (@($mfa | ForEach-Object { ("$_" -split ':')[0].Trim() } | Select-Object -Unique) -join ', ')
+        Grupy                   = $groups.Count
+        __detail                = $Detail
+        __flag                  = $(if (-not $enabled) { 'muted' } elseif ($mfa.Count -eq 0 -and $Detail['Typ'] -ne 'Guest') { 'warn' } else { '' })
+    }
+}
+
 # Wyszukanie użytkownika po UPN / ID
 function Resolve-HTM365User {
     param ([Parameter(Mandatory)][string]$Identity)
@@ -871,6 +915,231 @@ function Get-HTM365FailedSignIns {
     }
     return $result.ToArray()
 }
+
+#region Logi logowań całej organizacji (1 / 7 / 30 dni)
+$script:SignInLogKinds = [ordered]@{
+    Interactive    = 'Interaktywne (logowania użytkowników)'
+    NonInteractive = 'Nieinteraktywne (aplikacje odnawiają dostęp)'
+    All            = 'Interaktywne i nieinteraktywne'
+}
+$script:SignInLogResults = [ordered]@{ All = 'Wszystkie'; Success = 'Udane'; Failure = 'Nieudane' }
+$script:SignInLogViews = [ordered]@{
+    Entries   = 'Wpisy (wiersz = logowanie)'
+    Accounts  = 'Konta (wiersz = konto)'
+    Apps      = 'Aplikacje'
+    Countries = 'Kraje'
+    Errors    = 'Błędy logowania'
+}
+$script:SignInLogPeriods = [ordered]@{ '1' = 'Ostatni dzień (24 h)'; '7' = 'Ostatnie 7 dni'; '30' = 'Ostatnie 30 dni' }
+function Get-HTSignInLogKinds { return $script:SignInLogKinds }
+function Get-HTSignInLogResults { return $script:SignInLogResults }
+function Get-HTSignInLogViews { return $script:SignInLogViews }
+function Get-HTSignInLogPeriods { return $script:SignInLogPeriods }
+
+# Filtr OData dziennika logowań: okres, wynik, konto (pełny UPN albo jego początek), początek nazwy aplikacji, rodzaj
+function Get-HTM365SignInLogFilter {
+    param(
+        [ValidateRange(1, 30)][int]$Days = 1,
+        [ValidateSet('All', 'Success', 'Failure')][string]$Result = 'All',
+        [string]$User = '',
+        [string]$App = '',
+        [ValidateSet('Interactive', 'NonInteractive')][string]$Kind = 'Interactive',
+        [datetime]$Now = (Get-Date)
+    )
+    $since = $Now.ToUniversalTime().AddDays(-$Days).ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+    $parts = New-Object System.Collections.Generic.List[string]
+    $parts.Add("createdDateTime ge $since")
+    if ($Result -eq 'Success') { $parts.Add('status/errorCode eq 0') } elseif ($Result -eq 'Failure') { $parts.Add('status/errorCode ne 0') }
+    $u = ([string]$User).Trim().Replace("'", "''")
+    if ($u) { $parts.Add($(if ($u -match '^[^@\s]+@[^@\s]+\.[^@\s]+$') { "userPrincipalName eq '$u'" } else { "startswith(userPrincipalName,'$u')" })) }
+    $a = ([string]$App).Trim().Replace("'", "''")
+    if ($a) { $parts.Add("startswith(appDisplayName,'$a')") }
+    if ($Kind -eq 'NonInteractive') { $parts.Add("signInEventTypes/any(t: t eq 'nonInteractiveUser')") }
+    return ($parts -join ' and ')
+}
+
+# Czas logowania jako DateTime (Graph zwraca tekst ISO albo - po konwersji JSON - DateTime)
+function Get-HTSignInTime {
+    param([AllowNull()][object]$Value)
+    if ($Value -is [datetime]) { return $Value }
+    $parsed = [datetimeoffset]::MinValue
+    if ([datetimeoffset]::TryParse([string]$Value, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) { return $parsed.LocalDateTime }
+    return [datetime]::MinValue
+}
+
+function Invoke-HTSignInLogPage {
+    param([Parameter(Mandatory)][string]$Uri)
+    try { return Invoke-HTMgGraphRequest -Params @{ Uri = $Uri; Method = 'GET'; OutputType = 'PSObject'; ErrorAction = 'Stop' } }
+    catch {
+        if ("$($_.Exception.Message)" -match 'RequestFromNonPremiumTenant|NonPremium') { throw [System.InvalidOperationException]::new('Dziennik logowań przez Microsoft Graph wymaga licencji Entra ID P1 lub P2 w tenancie (bez niej - tylko centrum administracyjne Entra, 7 dni).', $_.Exception) }
+        throw
+    }
+}
+
+<#
+    Logowania wszystkich kont z ostatnich -Days dni (1, 7, 30 - dziennik Entra ID przechowuje 30 dni, AuditLog.Read.All,
+    Entra ID P1): interaktywne (v1.0), nieinteraktywne (beta, signInEventTypes) albo oba rodzaje. -Max ogranicza liczbę
+    wpisów na rodzaj (najnowsze; nieinteraktywnych bywa bardzo dużo). Zwraca obiekty Graph z polem __kind, od najnowszych.
+#>
+function Get-HTM365SignInLog {
+    param(
+        [ValidateRange(1, 30)][int]$Days = 1,
+        [ValidateSet('Interactive', 'NonInteractive', 'All')][string]$Kind = 'Interactive',
+        [ValidateSet('All', 'Success', 'Failure')][string]$Result = 'All',
+        [string]$User = '',
+        [string]$App = '',
+        [ValidateRange(1, 200000)][int]$Max = 5000
+    )
+    $kinds = if ($Kind -eq 'All') { @('Interactive', 'NonInteractive') } else { @($Kind) }
+    $all = New-Object System.Collections.Generic.List[object]
+    foreach ($k in $kinds) {
+        $filter = Get-HTM365SignInLogFilter -Days $Days -Result $Result -User $User -App $App -Kind $k
+        $uri = Resolve-HTGraphUri -Uri "auditLogs/signIns?`$filter=$([uri]::EscapeDataString($filter))&`$top=500" -Beta:($k -eq 'NonInteractive')
+        $label = if ($k -eq 'NonInteractive') { 'nieinteraktywne' } else { 'interaktywne' }
+        $count = 0
+        $response = Invoke-HTSignInLogPage -Uri $uri
+        while ($response) {
+            foreach ($item in @($response.value)) {
+                if (-not $item) { continue }
+                $item | Add-Member -NotePropertyName __kind -NotePropertyValue $k -Force
+                $all.Add($item)
+                $count++
+            }
+            Write-Progress -Activity 'Logi logowań' -Status "$($label): pobrano $count"
+            if ($count -ge $Max -or -not $response.'@odata.nextLink') { break }
+            $response = Invoke-HTSignInLogPage -Uri $response.'@odata.nextLink'
+        }
+        if ($count -ge $Max) { Write-Log "Logi logowań ($label): pobrano limit $Max najnowszych wpisów - starsze pominięto (zawęź okres, konto, aplikację albo zwiększ limit)." "Warn" }
+    }
+    $sorted = @($all | Sort-Object -Property @{ Expression = { Get-HTSignInTime $_.createdDateTime } } -Descending)
+    return $sorted
+}
+
+# Opis kodu błędu logowania (Diagnoza logowania), gdy moduł bezpieczeństwa jest wczytany
+function Get-HTSignInLogErrorText {
+    param([int]$Code, [string]$Reason = '')
+    if ($Code -eq 0) { return '' }
+    $hint = if (Get-Command -Name Get-HTSignInErrorHint -ErrorAction Ignore) { Get-HTSignInErrorHint -Code $Code } else { '' }
+    if ($hint -and $hint -notlike 'Kod błędu*') { return $hint }
+    return $Reason
+}
+
+<#
+    Widoki logów logowań: Entries - wiersz = logowanie; Accounts - wiersz = konto (logowania udane/nieudane, ostatnie, kraje,
+    adresy IP, aplikacje, najczęstszy błąd - wyróżnione dużo nieudanych, logowania z kilku krajów); Apps - wiersz = aplikacja;
+    Countries - wiersz = kraj; Errors - wiersz = kod błędu z opisem.
+#>
+function ConvertTo-HTSignInLogView {
+    param(
+        [AllowEmptyCollection()][object[]]$SignIns = @(),
+        [ValidateSet('Entries', 'Accounts', 'Apps', 'Countries', 'Errors')][string]$View = 'Entries'
+    )
+    $items = @($SignIns | Where-Object { $_ })
+    $isFail = { param($s) [int]$s.status.errorCode -ne 0 }
+    $latest = { param($list) $t = @($list | ForEach-Object { Get-HTSignInTime $_.createdDateTime } | Sort-Object -Descending); if ($t.Count -and $t[0] -gt [datetime]::MinValue) { $t[0] } else { $null } }
+    $top = { param($values, [int]$N = 3) @($values | Where-Object { $_ } | Group-Object | Sort-Object -Property @{ Expression = 'Count'; Descending = $true }, @{ Expression = 'Name'; Descending = $false } | Select-Object -First $N | ForEach-Object { if ($_.Count -gt 1) { "$($_.Name) ($($_.Count))" } else { $_.Name } }) -join ', ' }
+    switch ($View) {
+        'Entries' {
+            foreach ($s in $items) {
+                $base = ConvertTo-HTSignInRow -SignIn $s
+                $row = [ordered]@{
+                    Czas       = $base.Czas
+                    Użytkownik = $base.Użytkownik
+                    Nazwa      = $s.userDisplayName
+                    Aplikacja  = $base.Aplikacja
+                    Zasób      = $s.resourceDisplayName
+                    Rodzaj     = $(if ($s.__kind -eq 'NonInteractive' -or $s.isInteractive -eq $false) { 'Nieinteraktywne' } else { 'Interaktywne' })
+                }
+                foreach ($p in $base.PSObject.Properties) { if (-not $row.Contains($p.Name)) { $row[$p.Name] = $p.Value } }
+                if ([int]$s.status.errorCode -ne 0) { $row['Opis błędu'] = Get-HTSignInLogErrorText -Code ([int]$s.status.errorCode) -Reason ([string]$s.status.failureReason) }
+                [PSCustomObject]$row
+            }
+        }
+        'Accounts' {
+            $groups = @($items | Group-Object -Property { ([string]$_.userPrincipalName).ToLowerInvariant() })
+            $rows = foreach ($g in $groups) {
+                $list = @($g.Group)
+                $failed = @($list | Where-Object { & $isFail $_ })
+                $ok = @($list | Where-Object { -not (& $isFail $_) })
+                $countries = @($list | ForEach-Object { $_.location.countryOrRegion } | Where-Object { $_ } | Select-Object -Unique | Sort-Object)
+                $notes = New-Object System.Collections.Generic.List[string]
+                if ($failed.Count -ge 10 -and $failed.Count -gt $ok.Count) { $notes.Add('dużo nieudanych logowań') }
+                elseif ($failed.Count -and -not $ok.Count) { $notes.Add('tylko nieudane logowania') }
+                if ($countries.Count -gt 1) { $notes.Add("logowania z kilku krajów: $($countries -join ', ')") }
+                $topError = @($failed | Group-Object -Property { [int]$_.status.errorCode } | Sort-Object Count -Descending | Select-Object -First 1)
+                [PSCustomObject]@{
+                    Konto                = $list[0].userPrincipalName
+                    Nazwa                = $list[0].userDisplayName
+                    Logowań              = $list.Count
+                    Udane                = $ok.Count
+                    Nieudane             = $failed.Count
+                    'Ostatnie udane'     = & $latest $ok
+                    'Ostatnie nieudane'  = & $latest $failed
+                    'Najczęstszy błąd'   = $(if ($topError) { $code = [int]$topError[0].Name; "$code ($($topError[0].Count)×): $(Get-HTSignInLogErrorText -Code $code -Reason ([string]$topError[0].Group[0].status.failureReason))" } else { '' })
+                    Kraje                = ($countries -join ', ')
+                    'Adresy IP'          = @($list | ForEach-Object { $_.ipAddress } | Where-Object { $_ } | Select-Object -Unique).Count
+                    Aplikacje            = & $top @($list | ForEach-Object { $_.appDisplayName })
+                    Uwagi                = ($notes -join '; ')
+                    __flag               = $(if ($failed.Count -ge 10 -and $failed.Count -gt $ok.Count) { 'crit' } elseif ($notes.Count) { 'warn' } else { '' })
+                }
+            }
+            @($rows | Sort-Object -Property @{ Expression = 'Nieudane'; Descending = $true }, @{ Expression = 'Logowań'; Descending = $true })
+        }
+        'Apps' {
+            $rows = foreach ($g in @($items | Group-Object -Property { [string]$_.appDisplayName })) {
+                $list = @($g.Group)
+                $failed = @($list | Where-Object { & $isFail $_ })
+                [PSCustomObject]@{
+                    Aplikacja           = $(if ($g.Name) { $g.Name } else { '(bez nazwy)' })
+                    Logowań             = $list.Count
+                    Kont                = @($list | ForEach-Object { ([string]$_.userPrincipalName).ToLowerInvariant() } | Select-Object -Unique).Count
+                    Nieudane            = $failed.Count
+                    'Ostatnie logowanie' = & $latest $list
+                    Zasoby              = & $top @($list | ForEach-Object { $_.resourceDisplayName })
+                    __flag              = $(if ($list.Count -ge 5 -and $failed.Count * 2 -ge $list.Count) { 'warn' } else { '' })
+                }
+            }
+            @($rows | Sort-Object -Property @{ Expression = 'Logowań'; Descending = $true })
+        }
+        'Countries' {
+            $rows = foreach ($g in @($items | Group-Object -Property { [string]$_.location.countryOrRegion })) {
+                $list = @($g.Group)
+                $failed = @($list | Where-Object { & $isFail $_ })
+                [PSCustomObject]@{
+                    Kraj                = $(if ($g.Name) { $g.Name } else { '(nieznany)' })
+                    Logowań             = $list.Count
+                    Kont                = @($list | ForEach-Object { ([string]$_.userPrincipalName).ToLowerInvariant() } | Select-Object -Unique).Count
+                    Udane               = $list.Count - $failed.Count
+                    Nieudane            = $failed.Count
+                    Miasta              = & $top @($list | ForEach-Object { $_.location.city }) 5
+                    'Konta (przykłady)' = & $top @($list | ForEach-Object { $_.userPrincipalName }) 5
+                    'Ostatnie logowanie' = & $latest $list
+                    __flag              = $(if ($failed.Count -and $failed.Count -eq $list.Count) { 'crit' } else { '' })
+                }
+            }
+            @($rows | Sort-Object -Property @{ Expression = 'Logowań'; Descending = $true })
+        }
+        'Errors' {
+            $rows = foreach ($g in @($items | Where-Object { & $isFail $_ } | Group-Object -Property { [int]$_.status.errorCode })) {
+                $list = @($g.Group)
+                $code = [int]$g.Name
+                [PSCustomObject]@{
+                    Kod                 = $code
+                    Liczba              = $list.Count
+                    Kont                = @($list | ForEach-Object { ([string]$_.userPrincipalName).ToLowerInvariant() } | Select-Object -Unique).Count
+                    Powód               = [string]$list[0].status.failureReason
+                    Opis                = Get-HTSignInLogErrorText -Code $code -Reason ([string]$list[0].status.failureReason)
+                    'Konta (przykłady)' = & $top @($list | ForEach-Object { $_.userPrincipalName }) 5
+                    Aplikacje           = & $top @($list | ForEach-Object { $_.appDisplayName })
+                    'Ostatnio'          = & $latest $list
+                    __flag              = $(if ($code -in 50053, 50126, 53003) { 'warn' } else { '' })
+                }
+            }
+            @($rows | Sort-Object -Property @{ Expression = 'Liczba'; Descending = $true })
+        }
+    }
+}
+#endregion
 #endregion
 
 #region Raporty użytkowników

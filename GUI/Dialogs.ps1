@@ -180,6 +180,7 @@ function Show-HTSettingsDialog {
     $webhookSet = [bool]$cfg.TeamsWebhookProtected
     $tokenSet = [bool]$cfg.UpdateTokenProtected
     $languages = @(Get-HTLanguages)
+    $loginMethods = [ordered]@{ Browser = 'Przeglądarka'; Wam = 'Okno logowania Windows (WAM)' }
     $fields = @(
         @{ Type = 'Header'; Label = 'Aplikacja'; Icon = 'E713'; Hint = "Działanie okna, powiadomienia, eksport i dziennik. Plik konfiguracji: $Global:ConfigPath" }
         @{ Name = 'Language'; Label = 'Język interfejsu'; Type = 'Combo'; Options = @($languages | ForEach-Object { $_.Name }); Default = [string](@($languages | Where-Object { $_.Code -eq $(if ($cfg.Language) { [string]$cfg.Language } else { 'pl' }) })[0].Name); Hint = 'Language of the interface - after the change the program restarts. Słownik: folder Lang (np. en.json); teksty bez tłumaczenia zostają po polsku.' }
@@ -217,6 +218,11 @@ function Show-HTSettingsDialog {
         @{ Name = 'InactiveDays'; Label = 'Próg nieaktywności kont (dni)'; Type = 'Number'; Default = [int]$cfg.InactiveDays; Min = 1; Max = 3650; Hint = 'Domyślna wartość w raportach nieaktywnych kont i urządzeń.' }
         @{ Name = 'ShowSystemMailboxes'; Label = 'Pokazuj konta i skrzynki systemowe (DiscoverySearchMailbox, konto synchronizacji Entra Connect)'; Type = 'Check'; Default = [bool]$cfg.ShowSystemMailboxes; Hint = 'Skrzynka eDiscovery i konto «On-Premises Directory Synchronization Service Account» (Sync_…) są tworzone przez Microsoft - domyślnie ukryte na listach skrzynek i kont oraz w raportach (wpis w dzienniku pokazuje, co ukryto). Po zmianie wczytaj listy ponownie.' }
         @{ Name = 'ExchangeInBackground'; Label = 'Exchange w osobnym wątku (okno nie zamarza w czasie poleceń Exchange)'; Type = 'Check'; Default = $(if ($null -eq $cfg.ExchangeInBackground) { $true } else { [bool]$cfg.ExchangeInBackground }); Hint = 'Logowanie i polecenia Exchange działają poza wątkiem okna - w tym czasie można klikać w programie, a «Przerwij» zatrzymuje bieżące polecenie. Gdy coś nie działa, wyłącz i połącz się z Exchange ponownie (działanie jak w starszych wersjach).' }
+        @{ Name = 'LoginMethod'; Label = 'Logowanie do Microsoft 365 i Exchange Online'; Type = 'Combo'; Options = @($loginMethods.Values); Default = $loginMethods[$(if ("$($cfg.LoginMethod)" -eq 'Wam') { 'Wam' } else { 'Browser' })]
+            Hint = "Przeglądarka: Exchange w karcie przeglądarki; Microsoft Graph - z modułem Graph 2.34+ kodem w przeglądarce (program otwiera stronę microsoft.com/devicelogin i kopiuje kod), a z własną aplikacją Entra ID (pole niżej) - w karcie przeglądarki. Okno Windows: systemowe okno «Zaloguj się» (WAM) - w pytaniu «Zalogować do wszystkich aplikacji…?» wybierz «Nie, tylko w tej aplikacji». Teraz Graph: $(Get-HTGraphLoginModeText). Zmiana obowiązuje od następnego połączenia." }
+        @{ Name = 'GraphClientId'; Label = 'Client ID własnej aplikacji Entra ID (logowanie Graph w karcie przeglądarki, opcjonalnie)'; Default = "$($cfg.GraphClientId)"; Validation = 'Guid'
+            Hint = 'Rejestracja aplikacji: klient publiczny, adres przekierowania http://localhost (Mobile and desktop applications), uprawnienia delegowane Microsoft Graph - zgoda administratora przy pierwszym logowaniu. Może to być aplikacja PnP. Do tenantów klientów (GDAP) - aplikacja wielodostępna; puste - logowanie kodem.' }
+        @{ Name = 'GraphClientTenantId'; Label = 'Tenant tej aplikacji (ID albo domena, dla aplikacji jednodostępnej)'; Default = "$($cfg.GraphClientTenantId)"; Placeholder = 'firma.onmicrosoft.com' }
         @{ Name = 'LoginTimeoutMinutes'; Label = 'Limit czasu logowania w przeglądarce (minuty)'; Type = 'Number'; Default = [int]$cfg.LoginTimeoutMinutes; Min = 1; Max = 60; Hint = 'Po tym czasie oczekiwanie na logowanie jest anulowane (np. gdy karta przeglądarki została zamknięta).' }
         @{ Name = 'GraphScopes'; Label = 'Uprawnienia Microsoft Graph (jedno w linii)'; Type = 'Multiline'; Default = (@($cfg.GraphScopes) -join "`r`n"); Height = 120 }
         @{ Type = 'Buttons'; Label = 'Tenanty klientów (GDAP)'; Buttons = @(
@@ -266,6 +272,7 @@ function Show-HTSettingsDialog {
     $languageBefore = $(if ($cfg.Language) { [string]$cfg.Language } else { 'pl' })
     $chosenLanguage = @($languages | Where-Object { $_.Name -eq [string]$result['Language'] })[0]
     $cfg.Language = $(if ($chosenLanguage) { [string]$chosenLanguage.Code } else { $languageBefore })
+    $cfg.LoginMethod = $(if ([string]$result['LoginMethod'] -eq $loginMethods.Wam) { 'Wam' } else { 'Browser' })
     # PIN mógł zostać zmieniony w trakcie (przycisk «Zmień PIN») - zachowaj aktualny zapis
     foreach ($key in 'PinHash', 'PinSalt', 'PinLength') { $cfg.$key = $Global:HTConfig.$key }
     # Profile tenantów mogły zostać zmienione w trakcie (przycisk «Profile tenantów…» w sekcji Microsoft 365 i Exchange)
@@ -280,7 +287,8 @@ function Show-HTSettingsDialog {
     if ($result['UpdateToken']) { $cfg.UpdateTokenProtected = Protect-HTSecretText $result.UpdateToken }
     $cfg.TeamsNotify = @(foreach ($n in 'Offboarding', 'Jobs', 'Checklists') { if ($result["TeamsNotify$n"]) { $n } })
     foreach ($key in $result.Keys) {
-        if ($key -match '^(TeamsWebhook|TeamsWebhookClear|UpdateToken|UpdateTokenClear|TeamsNotify(Offboarding|Jobs|Checklists)|Language)$') { continue }
+        if ($key -match '^(TeamsWebhook|TeamsWebhookClear|UpdateToken|UpdateTokenClear|TeamsNotify(Offboarding|Jobs|Checklists)|Language|LoginMethod)$') { continue }
+        if ($key -in 'GraphClientId', 'GraphClientTenantId') { $cfg.$key = ([string]$result[$key]).Trim(); continue }
         $value = $result[$key]
         if ($key -eq 'GraphScopes') { $value = @(Split-HTInputList -Text $value) }
         if ($key -eq 'LastUsedClientID' -and -not $value) { $value = $null }

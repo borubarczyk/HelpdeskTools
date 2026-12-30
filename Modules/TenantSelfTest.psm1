@@ -586,6 +586,22 @@ Register-HTSelfTest -Key 'graph.signins' -Name 'Logowania (dziennik Entra ID)' -
     return "Ostatnich logowań $($me.UserPrincipalName): $($rows.Count)"
 }
 
+Register-HTSelfTest -Key 'graph.signinlog' -Name 'Logi logowań całej organizacji (24 h, interaktywne i nieinteraktywne)' -Service 'Graph' -Area 'Bezpieczeństwo' -Test {
+    try {
+        $interactive = @(Get-HTM365SignInLog -Days 1 -Kind Interactive -Max 200)
+        $nonInteractive = @(Get-HTM365SignInLog -Days 1 -Kind NonInteractive -Max 100)
+    }
+    catch {
+        if ("$($_.Exception.Message)" -match 'Premium|P1|license|licencj|NonPremium') { Skip-HTSelfTest 'Dziennik logowań wymaga licencji Entra ID P1.' }
+        throw
+    }
+    $all = @($interactive + $nonInteractive)
+    $accounts = @(ConvertTo-HTSignInLogView -SignIns $all -View Accounts)
+    $errors = @(ConvertTo-HTSignInLogView -SignIns $all -View Errors)
+    Assert-HTSelfTest (@($nonInteractive | Where-Object { $_.__kind -ne 'NonInteractive' }).Count -eq 0) 'Wpisy nieinteraktywne bez rodzaju'
+    return "Logowań z 24 h: interaktywnych $($interactive.Count) (do 200), nieinteraktywnych $($nonInteractive.Count) (do 100); kont: $($accounts.Count), kodów błędów: $($errors.Count)"
+}
+
 Register-HTSelfTest -Key 'graph.health' -Name 'Kondycja usług Microsoft 365' -Service 'Graph' -Area 'Organizacja' -Test {
     $rows = @(Get-HTM365ServiceHealth)
     return "Usług: $(@($rows).Count)"
