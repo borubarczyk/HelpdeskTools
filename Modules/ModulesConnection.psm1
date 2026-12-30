@@ -769,7 +769,7 @@ function Connect-Module {
                 try {
                     $loginItems = $null
                     if ($loginMode -eq 'DeviceCode' -and (Get-Command -Name Invoke-HTDeviceCodeLogin -ErrorAction Ignore)) {
-                        $loginItems = Invoke-HTDeviceCodeLogin -Title $loginTitle -Parameters $connectParams -ScriptBlock $deviceBlock
+                        $loginItems = Invoke-HTDeviceCodeLogin -Title $loginTitle -Parameters $connectParams -ScriptBlock $deviceBlock -AccountHint $loginHint
                     }
                     if ($null -eq $loginItems) { $loginItems = @(Invoke-HTLogin -Title $loginTitle -Mode $(if ($loginMode -eq 'Wam') { 'Wam' } else { 'Browser' }) -ScriptBlock $loginBlock) }
                     $orgName = @($loginItems | Where-Object { $_ -and $_.PSObject.Properties['HTOrgName'] } | ForEach-Object { [string]$_.HTOrgName } | Where-Object { $_ }) | Select-Object -Last 1
