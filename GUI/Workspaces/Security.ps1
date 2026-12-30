@@ -2,13 +2,202 @@
 # (sekrety i certyfikaty, zgody) oraz Microsoft Defender (alerty, incydenty, izolacja urządzeń)
 
 Register-HTWorkspace -Key 'Security' -Title 'Bezpieczeństwo' -Icon 'E83D' -Service 'Graph' `
-    -Description 'Entra ID: dostęp warunkowy, ryzykowni użytkownicy, dziennik inspekcji i role PIM; aplikacje: wygasające sekrety i zgody; Microsoft Defender: alerty, incydenty i izolacja urządzeń' `
-    -Categories @('Entra ID', 'Aplikacje', 'Defender', 'Raporty')
+    -Description 'Logowania: przegląd i logi całej organizacji; Entra ID: dostęp warunkowy, ryzykowni użytkownicy, dziennik inspekcji i role PIM; aplikacje: wygasające sekrety i zgody; Microsoft Defender: alerty, incydenty i izolacja urządzeń' `
+    -Categories @('Logowania', 'Entra ID', 'Aplikacje', 'Defender', 'Raporty')
 
 function Open-HTSecurityLink {
     param([string]$Url)
     if ($Url -match '^https://') { Start-Process $Url }
 }
+
+#region Logowania (dziennik logowań Entra ID: przegląd i logi całej organizacji)
+# Pobrane logowania są w pamięci modułu ($m.Data.SignInLog) - zmiana widoku przelicza je w tle, bez ponownego pobierania
+function Show-HTSignInCachedView {
+    param([Parameter(Mandatory)][hashtable]$Module, [Parameter(Mandatory)][string]$View, [string]$Account = '')
+    $cache = $Module.Data.SignInLog
+    if (-not $cache -or $null -eq $cache.Raw) { return }
+    $title = if ((Get-HTSignInOverviewViews).Contains($View)) { (Get-HTSignInOverviewViews)[$View] } else { $View }
+    $Module.Data.Account = $Account
+    $Module.ResultHint = if ($Account) { "Logowania konta $Account - «Widok» pokazuje znowu całą organizację" } elseif ($View -eq 'Findings') { 'Czerwone - pilne, żółte - do sprawdzenia, niebieskie - informacja; prawy przycisk - wpisy konta, diagnoza logowania, blokada konta' } else { 'Dwuklik albo prawy przycisk «Pokaż wpisy konta» - logowania wybranego konta (z pamięci)' }
+    $name = if ($Account) { "Logowania konta $Account" } else { "$($Module.Title) - $title" }
+    Invoke-HTQuery -Module $Module -Name $name -Background -Record None -Arguments @{ Raw = $cache.Raw; View = $View; Account = $Account } -ScriptBlock {
+        param($a)
+        $raw = $a.Raw
+        if ($a.Account) { $raw = @($raw | Where-Object { [string]$_.userPrincipalName -eq $a.Account }) }
+        ConvertTo-HTSignInLogView -SignIns $raw -View $a.View
+    } | Out-Null
+}
+
+function Get-HTSignInViewKey {
+    param([Parameter(Mandatory)][hashtable]$Module)
+    $views = if ($Module.Data.Views) { $Module.Data.Views } else { Get-HTSignInLogViews }
+    return [string]@($views.Keys)[[Math]::Max(0, $Module.C.View.SelectedIndex)]
+}
+
+function Invoke-HTSignInFetch {
+    <#
+        Pobranie logowań w tle (Get-HTM365SignInLog) do pamięci modułu i pokazanie wybranego widoku. -Overview: także liczby
+        do kafelków (Get-HTSignInStats). Zwraca pamięć (Raw, Query, Stats) albo $null.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Module, [Parameter(Mandatory)][hashtable]$Query, [switch]$Overview)
+    if (-not (Assert-HTGraphScopes -Scopes @('AuditLog.Read.All') -Feature 'Logowania (dziennik Entra ID)')) { return $null }
+    $view = Get-HTSignInViewKey -Module $Module
+    $cache = [hashtable]::Synchronized(@{ Raw = $null; Query = $Query; Stats = $null })
+    $Module.Data.SignInLog = $null
+    $Module.Data.Account = ''
+    $period = (Get-HTSignInLogPeriods)[[string]$Query.Days]
+    Invoke-HTQuery -Module $Module -Name "$($Module.Title) - $period" -Background -Arguments @{ Query = $Query; View = $view; Cache = $cache; Overview = [bool]$Overview } -ScriptBlock {
+        param($a)
+        $q = $a.Query
+        $raw = @(Get-HTM365SignInLog -Days $q.Days -Kind $q.Kind -Result $q.Result -User $q.User -App $q.App -Max $q.Max)
+        $a.Cache.Raw = $raw
+        $findings = $null
+        if ($a.Overview) {
+            Write-Progress -Activity 'Logowania' -Status 'analiza'
+            $findings = @(ConvertTo-HTSignInLogView -SignIns $raw -View Findings)
+            $a.Cache.Stats = Get-HTSignInStats -SignIns $raw -Findings $findings
+        }
+        if ($a.View -eq 'Findings' -and $null -ne $findings) { $findings } else { ConvertTo-HTSignInLogView -SignIns $raw -View $a.View }
+    } | Out-Null
+    if ($null -eq $cache.Raw) { return $null }
+    $Module.Data.SignInLog = $cache
+    $raw = @($cache.Raw)
+    if ($raw.Count -ge $Query.Max) { Show-HTToast "Pobrano limit $($Query.Max) najnowszych logowań - starsze pominięto. Zawęź okres albo zwiększ limit." 'warn' 8 }
+    return $cache
+}
+
+function Set-HTSignInOverviewTiles {
+    param([Parameter(Mandatory)][hashtable]$Module, $Stats)
+    if (-not $Stats) { foreach ($k in 'total', 'failed', 'attention', 'nomfa', 'legacy', 'risky') { Set-HTStatTile -Module $Module -Key $k -Value '–' }; return }
+    Set-HTStatTile -Module $Module -Key 'total' -Value ('{0:N0}' -f $Stats.Total) -Label "Logowania ($($Stats.Accounts) kont, krajów: $($Stats.Countries))"
+    Set-HTStatTile -Module $Module -Key 'failed' -Value ("{0:N0} ({1}%)" -f $Stats.Failed, $Stats.FailedPercent) -Tone $(if ($Stats.FailedPercent -ge 25) { 'crit' } elseif ($Stats.Failed) { 'warn' } else { 'ok' })
+    Set-HTStatTile -Module $Module -Key 'attention' -Value ([string]$Stats.AttentionAccounts) -Tone $(if ($Stats.Critical) { 'crit' } elseif ($Stats.AttentionAccounts) { 'warn' } else { 'ok' }) -Label $(if ($Stats.Critical) { "Konta wymagające uwagi (pilne: $($Stats.Critical))" } else { 'Konta wymagające uwagi' })
+    Set-HTStatTile -Module $Module -Key 'nomfa' -Value ([string]$Stats.NoMfaAccounts) -Tone $(if ($Stats.NoMfaAccounts) { 'warn' } else { 'ok' })
+    Set-HTStatTile -Module $Module -Key 'legacy' -Value ([string]$Stats.Legacy) -Tone $(if ($Stats.Legacy) { 'warn' } else { 'ok' }) -Label "Starsze protokoły ($($Stats.LegacyAccounts) kont)"
+    Set-HTStatTile -Module $Module -Key 'risky' -Value ([string]$Stats.Risky) -Tone $(if ($Stats.Risky) { 'crit' } else { 'ok' })
+}
+
+function Add-HTSignInRowActions {
+    # Akcje na wierszach z kontem (Konto albo Użytkownik): wpisy konta z pamięci, lista użytkowników, diagnoza, blokada
+    param([Parameter(Mandatory)][hashtable]$Module)
+    $upnOf = { param($rows) @($rows | ForEach-Object { foreach ($n in 'Konto', 'Użytkownik') { if ($_.PSObject.Properties[$n] -and "$($_.$n)" -match '@') { [string]$_.$n } } } | Select-Object -Unique) }
+    $Module.Data.UpnOf = $upnOf
+    Add-HTRowAction -Module $Module -Text 'Pokaż wpisy konta' -Icon 'E81C' -Action {
+        param($m, $rows)
+        $upn = @(& $m.Data.UpnOf $rows)[0]
+        if (-not $upn) { Show-HTToast 'Zaznacz wiersz z kontem.' 'warn'; return }
+        Show-HTSignInCachedView -Module $m -View 'Entries' -Account $upn
+    }
+    Add-HTRowAction -Module $Module -Text 'Zaznacz na liście użytkowników' -Icon 'E8B3' -Action {
+        param($m, $rows)
+        $upns = @(& $m.Data.UpnOf $rows | ForEach-Object { $_.ToLowerInvariant() })
+        $p = Get-HTPanel 'm365users'
+        $found = 0
+        foreach ($r in $p.Table.Rows) { if ($upns -contains ([string]$r['Sub']).Split(' ')[0].ToLowerInvariant()) { $r['Sel'] = $true; $found++ } }
+        Update-HTTargetCount $p
+        Show-HTToast "Zaznaczono na liście użytkowników Microsoft 365: $found (np. reset hasła, diagnoza logowania)." 'ok'
+    }
+    Add-HTRowAction -Module $Module -Text 'Diagnoza logowania konta' -Icon 'E9D9' -Action {
+        param($m, $rows)
+        $upn = @(& $m.Data.UpnOf $rows)[0]
+        if (-not $upn) { Show-HTToast 'Zaznacz wiersz z kontem.' 'warn'; return }
+        $p = Get-HTPanel 'm365users'
+        $found = $false
+        foreach ($r in $p.Table.Rows) { $hit = ([string]$r['Sub']).Split(' ')[0] -eq $upn; $r['Sel'] = $hit; if ($hit) { $found = $true } }
+        Update-HTTargetCount $p
+        if (-not $found) { Show-HTToast "Konta $upn nie ma na liście użytkowników Microsoft 365 - wczytaj listę w przestrzeni Microsoft 365." 'warn' 7; return }
+        Show-HTModule -Key 'm365.diag'
+    }
+    Add-HTRowAction -Module $Module -Text 'Zablokuj logowanie i unieważnij sesje' -Icon 'E72E' -Danger -Action {
+        param($m, $rows)
+        $targets = @(& $m.Data.UpnOf $rows | ForEach-Object { [PSCustomObject]@{ UPN = $_ } })
+        if (-not $targets.Count) { Show-HTToast 'Zaznacz wiersze z kontami.' 'warn'; return }
+        Invoke-HTRowAction -Module $m -Name 'Blokada logowania' -Rows $targets -Danger -Confirm 'Zablokować logowanie i unieważnić wszystkie sesje zaznaczonych kont (np. po potwierdzonym przejęciu)?' -Label { param($r) $r.UPN } -Action {
+            param($r)
+            $u = Resolve-HTM365User -Identity $r.UPN
+            Set-HTM365UserEnabled -Id $u.id -Enabled $false -RevokeSessions $true
+            Register-HTUndo -Operation 'Blokada logowania' -Object $r.UPN -Kind 'UserEnabled' -Data @{ UserId = $u.id; Enabled = $true }
+            'Zablokowano, sesje unieważnione'
+        }
+    }
+    $Module.RowDoubleClick = {
+        param($m, $row)
+        $item = Get-HTObjectValue $row '__obj'
+        $upn = if ($item) { @(& $m.Data.UpnOf @($item))[0] } else { '' }
+        if ($upn -and -not $m.Data.Account) { Show-HTSignInCachedView -Module $m -View 'Entries' -Account $upn }
+        else { Show-HTRowDetails -Module $m -Row $row }
+    }
+}
+
+Register-HTModule -Workspace 'Security' -Category 'Logowania' -Key 'sec.signins' -Title 'Przegląd logowań' -Icon 'E9D9' -Service 'Graph' `
+    -Description 'Ogólny obraz logowań w organizacji z ostatniego dnia, 7 albo 30 dni: liczby (logowania, nieudane, konta wymagające uwagi, bez MFA, starsze protokoły, ryzykowne) i lista «Wymaga uwagi» z zaleceniami - ataki na hasło, udane logowanie po serii nieudanych, odrzucone MFA, logowania z kilku krajów, starsze protokoły, ryzyko, Smart Lockout, logowania bez MFA. Widoki kont, wpisów, aplikacji, krajów i błędów bez ponownego pobierania (AuditLog.Read.All, Entra ID P1).' -Build {
+    param($m)
+    foreach ($t in @(@('total', 'Logowania', 'E81C'), @('failed', 'Nieudane logowania', 'E7BA'), @('attention', 'Konta wymagające uwagi', 'E730'), @('nomfa', 'Konta logujące się bez MFA', 'E8D7'), @('legacy', 'Starsze protokoły', 'E8AB'), @('risky', 'Ryzykowne logowania', 'E721'))) {
+        Add-HTStatTile -Module $m -Key $t[0] -Label $t[1] -Icon $t[2] | Out-Null
+    }
+    $m.Data.Views = Get-HTSignInOverviewViews
+    $row = Add-HTToolbarRow -Module $m
+    Add-HTLabel -Parent $row -Text 'Okres:' | Out-Null
+    $m.C.Period = Add-HTComboBox -Parent $row -Items @((Get-HTSignInLogPeriods).Values) -Selected 1 -Width 170
+    $m.C.NonInteractive = Add-HTCheckBox -Parent $row -Text 'Także nieinteraktywne (dużo wpisów, dłużej)'
+    Add-HTLabel -Parent $row -Text 'Maks. wpisów:' | Out-Null
+    $m.C.Max = Add-HTNumeric -Parent $row -Value 20000 -Minimum 500 -Maximum 200000
+    Add-HTButton -Parent $row -Module $m -Text 'Analizuj logowania' -Icon 'E9D9' -Primary -OnClick {
+        param($m)
+        $q = @{ Days = [int]@((Get-HTSignInLogPeriods).Keys)[[Math]::Max(0, $m.C.Period.SelectedIndex)]; Kind = $(if (Test-HTChecked $m.C.NonInteractive) { 'All' } else { 'Interactive' }); Result = 'All'; User = ''; App = ''; Max = [int](Get-HTNum $m.C.Max) }
+        Set-HTSignInOverviewTiles -Module $m -Stats $null
+        $cache = Invoke-HTSignInFetch -Module $m -Query $q -Overview
+        if ($cache) {
+            Set-HTSignInOverviewTiles -Module $m -Stats $cache.Stats
+            Set-HTStatus -Text "Logowań: $($cache.Stats.Total), nieudanych: $($cache.Stats.Failed), kont wymagających uwagi: $($cache.Stats.AttentionAccounts)"
+        }
+    } | Out-Null
+    $row2 = Add-HTToolbarRow -Module $m
+    Add-HTLabel -Parent $row2 -Text 'Widok:' | Out-Null
+    $m.C.View = Add-HTComboBox -Parent $row2 -Items @((Get-HTSignInOverviewViews).Values) -Width 220
+    Add-HTLabel -Parent $row2 -Hint -Text 'Liczby i wnioski z pobranych logowań; zmiana widoku - bez ponownego pobierania. Szczegółowe filtry (konto, aplikacja, wynik): «Logi logowań».' | Out-Null
+    Register-HTControlHandler -Control $m.C.View -EventName 'SelectionChanged' -Module $m -Action { param($m, $s) Show-HTSignInCachedView -Module $m -View (Get-HTSignInViewKey -Module $m) }
+    Add-HTSignInRowActions -Module $m
+}
+
+Register-HTModule -Workspace 'Security' -Category 'Logowania' -Key 'sec.signinlog' -Title 'Logi logowań' -Icon 'E81C' -Service 'Graph' `
+    -Description 'Logowania wszystkich kont z ostatniego dnia, 7 albo 30 dni: interaktywne i nieinteraktywne, udane i nieudane, filtr konta i aplikacji. Widoki: wpisy, konta (nieudane, kraje, adresy IP, najczęstszy błąd), aplikacje, kraje i błędy z opisem. Dziennik Entra ID przechowuje 30 dni (AuditLog.Read.All, Entra ID P1).' -Build {
+    param($m)
+    $row = Add-HTToolbarRow -Module $m
+    Add-HTLabel -Parent $row -Text 'Okres:' | Out-Null
+    $m.C.Period = Add-HTComboBox -Parent $row -Items @((Get-HTSignInLogPeriods).Values) -Width 170
+    Add-HTLabel -Parent $row -Text 'Rodzaj:' | Out-Null
+    $m.C.Kind = Add-HTComboBox -Parent $row -Items @((Get-HTSignInLogKinds).Values) -Width 290
+    Add-HTLabel -Parent $row -Text 'Wynik:' | Out-Null
+    $m.C.Result = Add-HTComboBox -Parent $row -Items @((Get-HTSignInLogResults).Values) -Width 120
+    $row2 = Add-HTToolbarRow -Module $m
+    Add-HTLabel -Parent $row2 -Text 'Konto:' | Out-Null
+    $m.C.User = Add-HTTextBox -Parent $row2 -Placeholder 'UPN albo jego początek (puste - wszystkie)' -Width 260
+    Add-HTLabel -Parent $row2 -Text 'Aplikacja:' | Out-Null
+    $m.C.App = Add-HTTextBox -Parent $row2 -Placeholder 'początek nazwy, np. Microsoft Teams' -Width 220
+    Add-HTLabel -Parent $row2 -Text 'Maks. wpisów:' | Out-Null
+    $m.C.Max = Add-HTNumeric -Parent $row2 -Value 5000 -Minimum 100 -Maximum 200000
+    $row3 = Add-HTToolbarRow -Module $m
+    Add-HTLabel -Parent $row3 -Text 'Widok:' | Out-Null
+    $m.C.View = Add-HTComboBox -Parent $row3 -Items @((Get-HTSignInLogViews).Values) -Width 220
+    Add-HTButton -Parent $row3 -Module $m -Text 'Pobierz logowania' -Icon 'E81C' -Primary -OnClick {
+        param($m)
+        $c = $m.C
+        $q = @{
+            Days = [int]@((Get-HTSignInLogPeriods).Keys)[[Math]::Max(0, $c.Period.SelectedIndex)]; Kind = [string]@((Get-HTSignInLogKinds).Keys)[[Math]::Max(0, $c.Kind.SelectedIndex)]
+            Result = [string]@((Get-HTSignInLogResults).Keys)[[Math]::Max(0, $c.Result.SelectedIndex)]; User = ([string]$c.User.Text).Trim(); App = ([string]$c.App.Text).Trim(); Max = [int](Get-HTNum $c.Max)
+        }
+        $cache = Invoke-HTSignInFetch -Module $m -Query $q
+        if ($cache) {
+            $raw = @($cache.Raw)
+            Set-HTStatus -Text "Logowań: $($raw.Count), nieudanych: $(@($raw | Where-Object { [int]$_.status.errorCode -ne 0 }).Count) - zmiana «Widoku» bez ponownego pobierania"
+        }
+    } | Out-Null
+    Add-HTLabel -Parent $row3 -Hint -Text 'Zmiana widoku pokazuje pobrane logowania inaczej - bez ponownego pobierania. Nieinteraktywnych logowań bywa bardzo dużo: zacznij od 1 dnia albo filtra konta.' | Out-Null
+    Register-HTControlHandler -Control $m.C.View -EventName 'SelectionChanged' -Module $m -Action { param($m, $s) Show-HTSignInCachedView -Module $m -View (Get-HTSignInViewKey -Module $m) }
+    Add-HTSignInRowActions -Module $m
+}
+#endregion
 
 #region Entra ID
 Register-HTModule -Workspace 'Security' -Category 'Entra ID' -Key 'sec.ca' -Title 'Dostęp warunkowy' -Icon 'E83D' -Service 'Graph' `

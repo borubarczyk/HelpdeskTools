@@ -80,7 +80,7 @@
   "ConfigVersion": 2,
   "LoginTimeoutMinutes": 5,
   "LoginMethod": "Browser",
-  "LoginPrivateWindow": true,
+  "DeviceLoginWindow": "App",
   "GraphClientId": "",
   "GraphClientTenantId": "",
   "AutoLockMinutes": 15,

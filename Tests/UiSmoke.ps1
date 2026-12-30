@@ -283,6 +283,27 @@ try {
 }
 catch { $failures.Add("Okienko logowania (XAML): $($_.Exception.Message)") }
 
+# Okno logowania w programie: składnik WebView2 (pobranie z nuget.org i suma SHA256), okno z pustym profilem i jego zamknięcie
+try {
+    $wvInstalled = $true
+    if (-not (& (Get-Module UIComponents) { Test-HTWebView2Sdk })) {
+        try { & (Get-Module UIComponents) { Install-HTWebView2Sdk } } catch { $wvInstalled = $false; Write-Host "Okno logowania: nie pobrano składnika WebView2 na maszynie testowej ($($_.Exception.Message))" }
+    }
+    if ($wvInstalled -and (Initialize-HTWebView2 -NoPrompt)) {
+        $wvState = [hashtable]::Synchronized(@{ App = $true; Title = 'Test'; Cancelled = $false; Reason = ''; Done = $false; DeviceCode = 'ABCD12345'; AccountHint = 'test@firma.pl'; Window = $null; WebView = $null })
+        [void](Show-HTLoginWebView -State $wvState)
+        $wvState.WebView.Source = [uri]'about:blank'
+        $limit = [datetime]::Now.AddSeconds(30)
+        while ($null -eq $wvState.WebView.CoreWebView2 -and [datetime]::Now -lt $limit) { Update-HTUi; Start-Sleep -Milliseconds 100 }
+        if ($null -eq $wvState.WebView.CoreWebView2) { $failures.Add('Okno logowania: WebView2 nie uruchomił się w 30 s.') }
+        else { Write-Host "Okno logowania: WebView2 $($wvState.WebView.CoreWebView2.Environment.BrowserVersionString) z pustym profilem - OK" }
+        Close-HTLoginWebView -State $wvState
+        if ($wvState.Window) { $failures.Add('Okno logowania: nie zamknięto okna.') }
+    }
+    elseif ($wvInstalled) { Write-Host 'Okno logowania: brak środowiska WebView2 Runtime na maszynie testowej - pominięto' }
+}
+catch { $failures.Add("Okno logowania (WebView2): $($_.Exception.Message)") }
+
 # Lista użytkowników Microsoft 365: przełączniki nad listą (rodzaj konta i stan) działają razem
 try {
     $usersPanel = Get-HTPanel 'm365users'
@@ -305,7 +326,7 @@ try {
     # Atrapa Start-Process (funkcja globalna przesłania polecenie także w modułach) - bez otwierania przeglądarki w teście
     function global:Start-Process { param([Parameter(ValueFromRemainingArguments)]$Rest) }
     try { [void](Set-HTLoginDeviceCode -State $loginState -Message 'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code ABCD12345 to authenticate.') }
-    finally { Remove-Item -LiteralPath Function:\global:Start-Process -ErrorAction SilentlyContinue }
+    finally { Remove-Item -LiteralPath Function:\global:Start-Process -ErrorAction SilentlyContinue; Remove-HTLoginProfiles -OlderThanMinutes 0 }
     if ($loginState.DeviceCode -ne 'ABCD12345' -or $loginState.DeviceUrl -ne 'https://microsoft.com/devicelogin') { $failures.Add("Kod logowania: «$($loginState.DeviceCode)» / «$($loginState.DeviceUrl)».") }
 }
 catch { $failures.Add("Filtry listy / kod logowania: $($_.Exception.Message)") }

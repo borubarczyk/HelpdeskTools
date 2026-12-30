@@ -2694,11 +2694,24 @@ function Set-HTLoginDeviceCode {
     $url = [regex]::Match($Message, 'https://[^\s"]+').Value.TrimEnd('.', ',')
     if (-not $url) { $url = 'https://microsoft.com/devicelogin' }
     try { [System.Windows.Clipboard]::SetText($code) } catch { Write-Verbose "Schowek: $_" }
-    # Okno prywatne (domyślnie): bez automatycznego logowania kontem Windows / przeglądarki - zawsze wybór konta
+    if ($State) { $State.DeviceUrl = $url; $State.DeviceCode = $code }
+    # Okno programu (WebView2, pusty profil) - strona i kod w nim; inaczej przeglądarka
+    if ($State -and $State['App'] -and $State.WebView) {
+        try {
+            $State.Window.FindName('code').Text = $code
+            $State.Window.FindName('info').Text = "Kod jest wpisany na stronie (i w schowku) - kliknij «Dalej», podaj konto i zaloguj się. Kod jest ważny kilkanaście minut."
+            $State.WebView.Source = [uri]$url
+            Set-HTStatus -Text "Logowanie kodem: dokończ w oknie logowania programu"
+            Write-Log -Message 'Logowanie kodem w oknie programu (WebView2, pusty profil) - kod wpisany na stronie i skopiowany do schowka.' -Type 'Info'
+            return $true
+        }
+        catch { Write-Log -Message "Okno logowania w programie: $($_.Exception.Message) - strona w przeglądarce." -Type 'Warn' }
+    }
+    # Okno prywatne (osobny, pusty profil): bez automatycznego logowania kontem Windows / przeglądarki - zawsze wybór konta
     $open = $null
-    try { $open = Open-HTBrowserPage -Url $url -Private:($Global:LoginPrivateWindow -ne $false) }
+    try { $open = Open-HTBrowserPage -Url $url -Private:($Global:DeviceLoginWindow -ne 'Browser') }
     catch { Write-Log -Message "Nie otwarto strony logowania ($url): $($_.Exception.Message)" -Type 'Warn' }
-    if ($State) { $State.OpenCommand = $open; $State.DeviceUrl = $url; $State.DeviceCode = $code }
+    if ($State) { $State.OpenCommand = $open }
     Set-HTStatus -Text "Logowanie kodem: wpisz $code na stronie $url"
     Write-Log -Message "Logowanie kodem w przeglądarce: strona $url$(if ($open -and $open.Private) { " w oknie prywatnym ($($open.Browser))" }) - kod skopiowany do schowka." -Type 'Info'
     return $true
@@ -2713,11 +2726,31 @@ function Invoke-HTDeviceCodeLogin {
     #>
     param([Parameter(Mandatory)][scriptblock]$ScriptBlock, [hashtable]$Parameters = @{}, [string]$Title = 'Microsoft 365', [int]$TimeoutSeconds = 900, [string]$AccountHint = '')
     if (-not (Test-HTBackgroundAvailable)) { return $null }
-    $watch = Start-HTLoginWatchdog -Title $Title -TimeoutSeconds $TimeoutSeconds -Mode 'DeviceCode' -AccountHint $AccountHint
+    # Okno programu (WebView2) albo okienko «Trwa logowanie» ze stroną w przeglądarce
+    $useApp = ($Global:DeviceLoginWindow -eq 'App') -and (Initialize-HTWebView2)
+    if ($useApp) {
+        Remove-HTLoginProfiles
+        $watch = [hashtable]::Synchronized(@{
+                Mode = 'DeviceCode'; App = $true; Title = $Title; Cancelled = $false; Reason = ''; Done = $false; DeviceCode = ''; DeviceUrl = ''
+                AccountHint = [string]$AccountHint; Started = [datetime]::Now; TimeoutSeconds = $TimeoutSeconds; Window = $null; WebView = $null; Folder = ''; OpenCommand = $null
+            })
+        try { [void](Show-HTLoginWebView -State $watch) }
+        catch {
+            Write-Log -Message "Okno logowania w programie: $($_.Exception.Message) - strona w przeglądarce." -Type 'Warn'
+            $script:WebView2Ready = $false
+            $useApp = $false
+        }
+    }
+    if (-not $useApp) { $watch = Start-HTLoginWatchdog -Title $Title -TimeoutSeconds $TimeoutSeconds -Mode 'DeviceCode' -AccountHint $AccountHint }
     $results = New-Object System.Collections.Generic.List[object]
-    Set-HTStatus -Text "Logowanie: $Title - kod logowania w przeglądarce…"
+    Set-HTStatus -Text "Logowanie: $Title - kod logowania…"
+    # Anulowanie: przycisk / zamknięcie okna logowania albo limit czasu (okno programu nie ma własnego licznika)
+    $cancelCheck = {
+        if ($watch['App'] -and -not $watch.Cancelled -and ([datetime]::Now - $watch.Started).TotalSeconds -ge $watch.TimeoutSeconds) { $watch.Cancelled = $true; $watch.Reason = 'timeout' }
+        [bool]$watch.Cancelled
+    }.GetNewClosure()
     try {
-        Invoke-HTBackground -Name "Logowanie: $Title" -Arguments @{ Parameters = $Parameters } -ScriptBlock $ScriptBlock -CancelCheck { [bool]$watch.Cancelled }.GetNewClosure() -OnItem {
+        Invoke-HTBackground -Name "Logowanie: $Title" -Arguments @{ Parameters = $Parameters } -ScriptBlock $ScriptBlock -CancelCheck $cancelCheck -OnItem {
             param($item)
             if ($item -is [string] -and (Set-HTLoginDeviceCode -State $watch -Message $item)) { return }
             $results.Add($item)
@@ -2728,12 +2761,189 @@ function Invoke-HTDeviceCodeLogin {
         throw [System.OperationCanceledException]::new("Nie połączono z usługą $Title - $why.")
     }
     finally {
-        Stop-HTLoginWatchdog -State $watch
+        if ($watch['App']) { Close-HTLoginWebView -State $watch } else { Stop-HTLoginWatchdog -State $watch }
         $w = $script:UI.Window
         if ($w -and $w.IsVisible) { [void]$w.Activate(); $w.Topmost = $true; $w.Topmost = $false }
     }
     return , $results.ToArray()
 }
+
+#region Okno logowania w programie (Microsoft WebView2 - silnik Edge z pustym profilem)
+<#
+    Strona logowania kodem w oknie programu: WebView2 z profilem w pamięci (InPrivate) w osobnym folderze tymczasowym
+    i bez logowania kontem Windows - nic nie jest zalogowane, więc zawsze podaje się konto (także gdy w przeglądarce są
+    otwarte okna prywatne z innym kontem). Składnik Microsoft.Web.WebView2 (nuget.org, licencja BSD) jest pobierany raz,
+    za zgodą, w przypiętej wersji ze sprawdzeniem sumy SHA256; środowisko WebView2 Runtime jest częścią Windows 10/11.
+#>
+$script:WebView2Sdk = @{ Version = '1.0.4443.33'; Sha256 = 'A570CB0767DB31C525040C4F889AA32CEDBD71FF92D5FC2E0E98B85F9530D44B' }
+$script:WebView2Ready = $null
+$script:WebView2LoaderSet = $false
+
+function Get-HTWebView2Folder {
+    $base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [System.IO.Path]::GetTempPath() }
+    return (Join-Path $base "HelpdeskTools\WebView2\$($script:WebView2Sdk.Version)")
+}
+
+function Test-HTWebView2Sdk {
+    $dir = Get-HTWebView2Folder
+    foreach ($f in 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.Wpf.dll', 'WebView2Loader.dll') { if (-not (Test-Path -LiteralPath (Join-Path $dir $f))) { return $false } }
+    return $true
+}
+
+function Install-HTWebView2Sdk {
+    # Pakiet Microsoft.Web.WebView2 z nuget.org (wersja i SHA256 przypięte) - rozpakowane tylko biblioteki WPF i loader
+    $dir = Get-HTWebView2Folder
+    $v = $script:WebView2Sdk.Version
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) "HT-webview2-$v.nupkg"
+    $arch = switch ("$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)") { 'Arm64' { 'win-arm64' } 'X86' { 'win-x86' } default { 'win-x64' } }
+    Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$v/microsoft.web.webview2.$v.nupkg" -OutFile $tmp -UseBasicParsing -ErrorAction Stop
+    try {
+        $hash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
+        if ($hash -ne $script:WebView2Sdk.Sha256) { throw "Suma kontrolna pobranego pakietu WebView2 nie zgadza się ($hash) - pakiet odrzucony." }
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($tmp)
+        try {
+            foreach ($pair in @(@('lib_manual/netcoreapp3.0/Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.Core.dll'), @('lib_manual/netcoreapp3.0/Microsoft.Web.WebView2.Wpf.dll', 'Microsoft.Web.WebView2.Wpf.dll'), @("runtimes/$arch/native/WebView2Loader.dll", 'WebView2Loader.dll'), @('LICENSE.txt', 'LICENSE.txt'))) {
+                $entry = $zip.GetEntry($pair[0])
+                if (-not $entry) { throw "Brak pliku $($pair[0]) w pakiecie WebView2." }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $dir $pair[1]), $true)
+            }
+        }
+        finally { $zip.Dispose() }
+    }
+    finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    Write-Log -Message "Pobrano składnik okna logowania: Microsoft WebView2 SDK $v ($dir)." -Type 'Info'
+}
+
+function Initialize-HTWebView2 {
+    <#
+        Gotowość okna logowania w programie: składnik (pobierany za zgodą), biblioteki i środowisko WebView2 Runtime.
+        -NoPrompt: bez pytania o pobranie. Zwraca $true / $false (wynik zapamiętany do końca sesji).
+    #>
+    param([switch]$NoPrompt)
+    if ($null -ne $script:WebView2Ready) { return $script:WebView2Ready }
+    if (-not $IsWindows) { return $false }
+    try {
+        if (-not (Test-HTWebView2Sdk)) {
+            if ($NoPrompt) { return $false }
+            $ok = Show-HTConfirm -Title 'Okno logowania' -ConfirmText 'Pobierz' -Message "Logowanie w oknie programu (czysta przeglądarka bez zalogowanych kont) wymaga składnika Microsoft WebView2 SDK $($script:WebView2Sdk.Version): ok. 10 MB z nuget.org, jednorazowo, do folderu $(Get-HTWebView2Folder).`n`nPobrać teraz? Bez niego strona logowania otworzy się w oknie prywatnym przeglądarki."
+            if (-not $ok) { $script:WebView2Ready = $false; return $false }
+            Set-HTStatus -Text 'Pobieranie składnika okna logowania (WebView2)…'
+            Update-HTUi
+            Install-HTWebView2Sdk
+        }
+        $dir = Get-HTWebView2Folder
+        if (-not ('Microsoft.Web.WebView2.Wpf.WebView2' -as [type])) {
+            Add-Type -LiteralPath (Join-Path $dir 'Microsoft.Web.WebView2.Core.dll')
+            Add-Type -LiteralPath (Join-Path $dir 'Microsoft.Web.WebView2.Wpf.dll')
+        }
+        $envType = 'Microsoft.Web.WebView2.Core.CoreWebView2Environment' -as [type]
+        if (-not $script:WebView2LoaderSet) { $envType::SetLoaderDllFolderPath($dir); $script:WebView2LoaderSet = $true }
+        $runtime = $envType::GetAvailableBrowserVersionString()
+        if (-not $runtime) { throw 'brak środowiska Microsoft Edge WebView2 Runtime' }
+        Write-HTDebug { "Okno logowania: WebView2 Runtime $runtime, składnik $($script:WebView2Sdk.Version)" }
+        $script:WebView2Ready = $true
+    }
+    catch {
+        Write-Log -Message "Okno logowania w programie niedostępne ($($_.Exception.Message)) - strona logowania w oknie prywatnym przeglądarki." -Type 'Warn'
+        $script:WebView2Ready = $false
+    }
+    return $script:WebView2Ready
+}
+
+function Show-HTLoginWebView {
+    <#
+        Okno logowania kodem: kod (z kopiowaniem), strona logowania Microsoft w WebView2 z pustym profilem w pamięci
+        i «Anuluj logowanie». Stronę ustawia Set-HTLoginDeviceCode (gdy przyjdzie kod) - kod jest wpisywany na stronie.
+        Zamknięcie okna albo «Anuluj» = $State.Cancelled.
+    #>
+    param([Parameter(Mandatory)][hashtable]$State)
+    $xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="Helpdesk Tools - logowanie"
+        Width="560" Height="800" WindowStartupLocation="CenterScreen" Background="#12171D" Foreground="#E4E8EF" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+  <Grid Margin="18,16,18,14">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <StackPanel>
+      <TextBlock Name="title" FontSize="16" FontWeight="SemiBold" Foreground="White" TextWrapping="Wrap"/>
+      <TextBlock Name="sub" Foreground="#8791A5" Margin="0,3,0,0" TextWrapping="Wrap" Text="Strona logowania Microsoft w oknie programu - bez zalogowanych kont Windows i przeglądarki."/>
+    </StackPanel>
+    <Grid Grid.Row="1" Margin="0,12,0,10">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <Border Padding="10,6" CornerRadius="8" Background="#0B0F14" BorderBrush="#2E3747" BorderThickness="1">
+        <TextBox Name="code" IsReadOnly="True" Text="…" FontFamily="Consolas" FontSize="24" FontWeight="SemiBold" Foreground="#8CB0FF" Background="Transparent" BorderThickness="0" HorizontalContentAlignment="Center"/>
+      </Border>
+      <Button Name="copy" Grid.Column="1" Content="Kopiuj kod" Padding="14,6" Margin="10,0,0,0" Background="#262D39" Foreground="#E4E8EF" BorderBrush="#3A4252"/>
+    </Grid>
+    <Border Name="host" Grid.Row="2" CornerRadius="8" Background="White" BorderBrush="#2E3747" BorderThickness="1"/>
+    <Grid Grid.Row="3" Margin="0,12,0,0">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <TextBlock Name="info" Foreground="#8791A5" TextWrapping="Wrap" VerticalAlignment="Center" Text="Przygotowanie logowania…"/>
+      <Button Name="cancel" Grid.Column="1" Content="Anuluj logowanie" Padding="16,6" Margin="10,0,0,0" Background="#3A1F25" Foreground="#FF8A95" BorderBrush="#5A2A33"/>
+    </Grid>
+  </Grid>
+</Window>
+"@
+    $w = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $w.FindName('title').Text = "Logowanie: $($State.Title)"
+    if ($State.AccountHint) { $w.FindName('sub').Text = "Zaloguj się kontem $($State.AccountHint). Strona logowania w oknie programu - bez zalogowanych kont Windows i przeglądarki." }
+    $folder = Join-Path ([System.IO.Path]::GetTempPath()) ('HT-login-' + [guid]::NewGuid().ToString('N'))
+    $wv = ('Microsoft.Web.WebView2.Wpf.WebView2' -as [type])::new()
+    $props = ('Microsoft.Web.WebView2.Wpf.CoreWebView2CreationProperties' -as [type])::new()
+    $props.UserDataFolder = $folder
+    if ($props.PSObject.Properties['IsInPrivateModeEnabled']) { $props.IsInPrivateModeEnabled = $true }
+    $wv.CreationProperties = $props
+    $wv.Tag = $State
+    # Po wczytaniu strony z polem kodu - kod wpisany (wystarczy «Dalej»); gdy się nie uda, kod jest w schowku
+    $wv.add_NavigationCompleted({
+            param($s, $e)
+            try {
+                $code = [string]$s.Tag.DeviceCode
+                if ($code -match '^[A-Z0-9-]+$') {
+                    $js = "(function(){var i=document.querySelector('input[name=""otc""]')||document.getElementById('otc');if(i&&!i.value){i.focus();i.value='$code';i.dispatchEvent(new Event('input',{bubbles:true}));i.dispatchEvent(new Event('change',{bubbles:true}));}})();"
+                    [void]$s.ExecuteScriptAsync($js)
+                }
+            }
+            catch { Write-Verbose "Okno logowania: $_" }
+        })
+    $w.FindName('host').Child = $wv
+    foreach ($n in 'cancel', 'copy') { $w.FindName($n).Tag = $State }
+    $w.Tag = $State
+    $w.FindName('cancel').add_Click({ param($s, $e) $s.Tag.Cancelled = $true; if (-not $s.Tag.Reason) { $s.Tag.Reason = 'user' }; $s.IsEnabled = $false })
+    $w.FindName('copy').add_Click({ param($s, $e) if ($s.Tag.DeviceCode) { try { [System.Windows.Clipboard]::SetText([string]$s.Tag.DeviceCode) } catch { Write-Verbose $_ } } })
+    $w.add_Closing({ param($s, $e) if (-not $s.Tag.Done) { $s.Tag.Cancelled = $true; if (-not $s.Tag.Reason) { $s.Tag.Reason = 'user' } } })
+    $State.Window = $w
+    $State.WebView = $wv
+    $State.Folder = $folder
+    $w.Show()
+    return $w
+}
+
+function Close-HTLoginWebView {
+    # Zamknięcie okna logowania i usunięcie profilu tymczasowego (po zakończeniu procesów przeglądarki - także starszych)
+    param([hashtable]$State)
+    if (-not $State) { return }
+    $State.Done = $true
+    try { if ($State.Window) { $State.Window.Close() } } catch { Write-Verbose "Okno logowania: $_" }
+    try { if ($State.WebView) { $State.WebView.Dispose() } } catch { Write-Verbose "Okno logowania: $_" }
+    $State.Window = $null
+    $State.WebView = $null
+    $timer = New-Object System.Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromSeconds(8)
+    $timer.add_Tick({ param($s, $e) $s.Stop(); Remove-HTLoginProfiles -OlderThanMinutes 0 })
+    $timer.Start()
+}
+
+function Remove-HTLoginProfiles {
+    # Foldery profili tymczasowych logowania (okno programu, okno prywatne przeglądarki) starsze niż N minut
+    param([int]$OlderThanMinutes = 10)
+    $limit = (Get-Date).AddMinutes(-$OlderThanMinutes)
+    foreach ($d in @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter 'HT-login-*' -ErrorAction SilentlyContinue)) {
+        if ($d.LastWriteTime -le $limit) { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+#endregion
+
 #endregion
 
 #region Obsługa zdarzeń kontrolek modułów (wspólny dyspozytor)
@@ -4575,6 +4785,11 @@ function Add-HTResultRows {
     param([Parameter(Mandatory)][hashtable]$Module, [AllowEmptyCollection()][object[]]$Objects)
     $table = $Module.Table
     if ($null -eq $table) { return }
+    # Wydajność (tysiące wierszy w wątku okna): zwykłe wartości bez wywołania funkcji na każdą komórkę, kolumny
+    # sprawdzane raz na nazwę w partii - wywołanie funkcji PowerShell kosztuje więcej niż sama wartość
+    $secret = @($Module.SecretColumns)
+    $hasSecret = $secret.Count -gt 0
+    $columnsDone = New-Object 'System.Collections.Generic.HashSet[string]'
     $table.BeginLoadData()
     try {
         foreach ($obj in $Objects) {
@@ -4592,20 +4807,28 @@ function Add-HTResultRows {
             }
             else {
                 foreach ($p in $obj.PSObject.Properties) {
-                    if ($p.Name -eq '__flag') { $values[$p.Name] = [string]$p.Value }
-                    elseif (-not $p.Name.StartsWith('__')) { $values[$p.Name] = ConvertTo-HTCellValue $p.Value }
+                    $pn = $p.Name
+                    if ($pn -eq '__flag') { $values[$pn] = [string]$p.Value; continue }
+                    if ($pn.StartsWith('__')) { continue }
+                    $v = $p.Value
+                    if ($null -eq $v) { $values[$pn] = [System.DBNull]::Value; continue }
+                    if ($v -is [System.Management.Automation.PSObject]) { $v = $v.PSObject.BaseObject }
+                    # Tekst bez daty ISO (2026-12-30T…) i liczby całkowite - bez zmian; reszta - ConvertTo-HTCellValue
+                    if (($v -is [string] -and -not ($v.Length -ge 16 -and $v[4] -eq '-' -and $v[10] -eq 'T')) -or $v -is [int] -or $v -is [long]) { $values[$pn] = $v }
+                    else { $values[$pn] = ConvertTo-HTCellValue $v }
                 }
             }
-            foreach ($name in @($values.Keys)) {
+            foreach ($name in $values.Keys) {
+                if (-not $columnsDone.Add([string]$name)) { continue }
                 if (-not $table.Columns.Contains($name)) { [void]$table.Columns.Add($name, [object]) }
-                if ($Module.SecretColumns -contains $name -and -not $table.Columns.Contains("__secret_$name")) { [void]$table.Columns.Add("__secret_$name", [object]) }
-                Add-HTGridColumn -Module $Module -Name $name
+                if ($hasSecret -and $secret -contains $name -and -not $table.Columns.Contains("__secret_$name")) { [void]$table.Columns.Add("__secret_$name", [object]) }
+                if (-not $Module.ColumnIndex -or -not $Module.ColumnIndex.ContainsKey($name)) { Add-HTGridColumn -Module $Module -Name $name }
             }
             $row = $table.NewRow()
             $search = New-Object System.Text.StringBuilder
             foreach ($name in $values.Keys) {
                 $v = $values[$name]
-                if ($Module.SecretColumns -contains $name) {
+                if ($hasSecret -and $secret -contains $name) {
                     $row["__secret_$name"] = $v
                     if (-not $Module.RevealSecrets -and $v -isnot [System.DBNull] -and [string]$v -ne '') { $v = '••••••••••' }
                     $row[$name] = $v
@@ -7546,14 +7769,22 @@ function Invoke-HTBackground {
     $bg.Current = $ps
     $bg.StopAt = $null
     $abandoned = $false
+    # Kursor «praca w tle» (strzałka z kółkiem) zamiast klepsydry - okno reaguje w czasie operacji
+    $window = $script:UI.Window
+    $previousCursor = if ($window) { $window.Cursor } else { $null }
+    if ($window) { $window.Cursor = [System.Windows.Input.Cursors]::AppStarting }
     Set-HTCancelVisible $true
     $results = New-Object System.Collections.Generic.List[object]
     $read = 0
     $progressRead = 0
+    # Porcja wyników na jeden przebieg - między porcjami okno odświeża się i reaguje na kliknięcia
+    $drainBudget = 300
     $drain = {
-        while ($read -lt $output.Count) {
+        $budget = $drainBudget
+        while ($read -lt $output.Count -and $budget -gt 0) {
             $item = $output[$read]
             $read++
+            $budget--
             if ($OnItem) { & $OnItem $item } else { $results.Add($item) }
         }
         $entry = $null
@@ -7580,13 +7811,14 @@ function Invoke-HTBackground {
                 throw (New-Object System.OperationCanceledException("Przerwano: $Name"))
             }
         }
-        . $drain
+        while ($read -lt $output.Count) { . $drain; Update-HTUi }
         try { [void]$ps.EndInvoke($handle) }
         catch [System.Management.Automation.PipelineStoppedException] { throw (New-Object System.OperationCanceledException("Przerwano: $Name")) }
         catch {
             $inner = if ($_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
             throw $inner
         }
+        while ($read -lt $output.Count) { . $drain; Update-HTUi }
         . $drain
         if ("$($ps.InvocationStateInfo.State)" -eq 'Stopped') { throw (New-Object System.OperationCanceledException("Przerwano: $Name")) }
         foreach ($err in @($ps.Streams.Error)) { Write-Log -Message "$($Name): $($err.Exception.Message)" -Type 'Warn' }
@@ -7594,6 +7826,7 @@ function Invoke-HTBackground {
         Write-HTCommandWarnings -Messages @($ps.Streams.Warning | ForEach-Object { [string]$_.Message }) -Where $Name
     }
     finally {
+        if ($window) { $window.Cursor = $previousCursor }
         $bg.Current = $previous
         $bg.StopAt = $previousStop
         if (-not $previous -and -not [int]$script:UI.StoppableDepth) { Set-HTCancelVisible $false }

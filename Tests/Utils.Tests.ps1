@@ -473,6 +473,13 @@ Describe "Logowanie kodem: okno prywatne przeglądarki" {
         ConvertTo-HTPrivateBrowserCommand -OpenCommand '"C:\Inna\przegladarka.exe" %1' -Url $url | Should -BeNullOrEmpty
         ConvertTo-HTPrivateBrowserCommand -OpenCommand '' -Url $url | Should -BeNullOrEmpty
     }
+    It "osobny, pusty profil: nowe wystąpienie przeglądarki, które nie współdzieli sesji z innymi oknami prywatnymi" {
+        $url = 'https://microsoft.com/devicelogin'
+        $edge = ConvertTo-HTPrivateBrowserCommand -OpenCommand '"C:\Edge\msedge.exe" %1' -Url $url -ProfileFolder 'C:\Temp\HT-login-1'
+        $edge.Arguments | Should -Be @('--user-data-dir=C:\Temp\HT-login-1', '--no-first-run', '--no-default-browser-check', '--inprivate', $url)
+        $ff = ConvertTo-HTPrivateBrowserCommand -OpenCommand '"C:\Firefox\firefox.exe" -osint -url "%1"' -Url $url -ProfileFolder 'C:\Temp\HT-login-2'
+        $ff.Arguments | Should -Be @('-no-remote', '-profile', 'C:\Temp\HT-login-2', '-private-window', $url)
+    }
     It "okno prywatne, gdy znana przeglądarka; inaczej zwykła karta" {
         Mock -ModuleName Utils Start-Process { }
         Mock -ModuleName Utils Get-HTPrivateBrowserCommand { @{ FilePath = 'C:\Edge\msedge.exe'; Arguments = @('--inprivate', 'https://microsoft.com/devicelogin'); Browser = 'Microsoft Edge (InPrivate)' } }
