@@ -983,3 +983,74 @@ Describe "Intune: analiza zasad grupy (raporty GPO)" {
         { Remove-HTGpoAnalyticsReport -Id 'r1' } | Should -Throw '*Intune Administrator*'
     }
 }
+
+Describe "Intune: stan migracji z hybrydy do Entra ID" {
+    BeforeAll {
+        $now = (Get-Date).ToUniversalTime()
+        $recent = $now.AddDays(-2).ToString('o')
+        $old = $now.AddDays(-200).ToString('o')
+        $script:Entra = @(
+            [PSCustomObject]@{ id = 'e1'; deviceId = 'D1'; displayName = 'PC-HYB-NOINTUNE'; operatingSystem = 'Windows'; operatingSystemVersion = '10.0.19045'; trustType = 'ServerAd'; accountEnabled = $true; approximateLastSignInDateTime = $recent }
+            [PSCustomObject]@{ id = 'e2'; deviceId = 'd2'; displayName = 'PC-HYB-INTUNE'; operatingSystem = 'Windows'; trustType = 'ServerAd'; accountEnabled = $true; approximateLastSignInDateTime = $recent }
+            [PSCustomObject]@{ id = 'e3'; deviceId = 'd3'; displayName = 'PC-HYB-READY'; operatingSystem = 'Windows'; trustType = 'ServerAd'; accountEnabled = $true; approximateLastSignInDateTime = $recent }
+            [PSCustomObject]@{ id = 'e4'; deviceId = 'd4'; displayName = 'PC-ENTRA'; operatingSystem = 'Windows'; trustType = 'AzureAd'; accountEnabled = $true; approximateLastSignInDateTime = $recent }
+            [PSCustomObject]@{ id = 'e5'; deviceId = 'd5'; displayName = 'PC-STARY'; operatingSystem = 'Windows'; trustType = 'ServerAd'; accountEnabled = $true; approximateLastSignInDateTime = $old }
+        )
+        $script:Intune = @(
+            [PSCustomObject]@{ id = 'm2'; deviceName = 'PC-HYB-INTUNE'; azureADDeviceId = 'D2'; complianceState = 'compliant'; lastSyncDateTime = $recent; serialNumber = 'SN2'; managementAgent = 'configurationManagerClientMdm'; operatingSystem = 'Windows' }
+            [PSCustomObject]@{ id = 'm3'; deviceName = 'PC-HYB-READY'; azureADDeviceId = 'd3'; complianceState = 'noncompliant'; lastSyncDateTime = $recent; serialNumber = 'SN3'; managementAgent = 'mdm'; operatingSystem = 'Windows' }
+            [PSCustomObject]@{ id = 'm4'; deviceName = 'PC-ENTRA'; azureADDeviceId = 'd4'; complianceState = 'compliant'; lastSyncDateTime = $recent; serialNumber = 'SN4'; managementAgent = 'mdm'; operatingSystem = 'Windows' }
+        )
+        $script:Autopilot = @(
+            [PSCustomObject]@{ id = 'a3'; serialNumber = 'sn3'; groupTag = 'Fala1'; deploymentProfileAssignmentStatus = 'assignedUnkownSyncState' }
+            [PSCustomObject]@{ id = 'a4'; serialNumber = 'SN4'; azureActiveDirectoryDeviceId = 'd4'; groupTag = 'Fala1'; deploymentProfileAssignmentStatus = 'assigned' }
+            [PSCustomObject]@{ id = 'a9'; serialNumber = 'SN9'; displayName = ''; deploymentProfileAssignmentStatus = 'notAssigned' }
+        )
+    }
+
+    It "etapy: hybryda bez Intune, w Intune bez Autopilot, gotowa (Autopilot po numerze seryjnym), zmigrowana, tylko w Autopilot, nieaktywna" {
+        $rows = @(ConvertTo-HTMigrationRows -Entra $script:Entra -Intune $script:Intune -Autopilot $script:Autopilot -StaleDays 90)
+        $rows.Count | Should -Be 6
+        $by = @{}; foreach ($r in $rows) { $by[$(if ($r.Komputer) { $r.Komputer } else { $r.'Numer seryjny' })] = $r }
+        $by['PC-HYB-NOINTUNE'].'Etap migracji' | Should -Be '1. Hybryda bez Intune'
+        $by['PC-HYB-NOINTUNE'].__flag | Should -Be 'warn'
+        $by['PC-HYB-INTUNE'].'Etap migracji' | Should -Be '2. Hybryda w Intune - brak w Autopilot'
+        $by['PC-HYB-INTUNE'].Zarządzanie | Should -Be 'Intune + ConfigMgr'
+        $by['PC-HYB-READY'].'Etap migracji' | Should -Be '3. Hybryda w Autopilot - gotowa do migracji'
+        $by['PC-HYB-READY'].'Group tag' | Should -Be 'Fala1'
+        $by['PC-HYB-READY'].Uwagi | Should -Match 'niezgodny'
+        $by['PC-ENTRA'].'Etap migracji' | Should -Be '4. Entra ID w Intune - zmigrowany'
+        $by['PC-ENTRA'].__flag | Should -Be 'ok'
+        $by['SN9'].'Etap migracji' | Should -Be 'Tylko w Autopilot (czeka na instalację)'
+        $by['SN9'].Uwagi | Should -Match 'Autopilot bez profilu'
+        $by['PC-STARY'].__stale | Should -BeTrue
+        $by['PC-STARY'].__flag | Should -Be 'muted'
+        $by['PC-HYB-READY'].__intuneId | Should -Be 'm3'
+    }
+
+    It "liczby: komputery aktywne, w Intune i w Autopilot (%), gotowe, zmigrowane, nieaktywne" {
+        $s = Get-HTMigrationStats -Rows @(ConvertTo-HTMigrationRows -Entra $script:Entra -Intune $script:Intune -Autopilot $script:Autopilot -StaleDays 90)
+        $s.Computers | Should -Be 4
+        $s.Hybrid | Should -Be 3
+        $s.Entra | Should -Be 1
+        $s.InIntunePct | Should -Be 75
+        $s.InAutopilotPct | Should -Be 50
+        $s.Ready | Should -Be 1
+        $s.Migrated | Should -Be 1
+        $s.NoIntune | Should -Be 1
+        $s.Stale | Should -Be 1
+        $s.AutopilotOnly | Should -Be 1
+    }
+
+    It "pobieranie: urządzenia Entra (v1.0), Intune (beta - rodzaj dołączenia i agent), Autopilot; filtr Windows" {
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest {
+            if ($Uri -like 'devices*') { return @([PSCustomObject]@{ deviceId = 'x'; operatingSystem = 'Windows' }, [PSCustomObject]@{ deviceId = 'y'; operatingSystem = 'iOS' }) }
+            if ($Uri -like 'deviceManagement/managedDevices*') { return @([PSCustomObject]@{ id = 'm'; operatingSystem = 'Android' }) }
+            return @()
+        }
+        $src = Get-HTMigrationSourceData -WindowsOnly
+        $src.Entra.Count | Should -Be 1
+        $src.Intune.Count | Should -Be 0
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -like 'deviceManagement/managedDevices*joinType*' -and $Beta -and $All }
+    }
+}

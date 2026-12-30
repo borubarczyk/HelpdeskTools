@@ -2,7 +2,7 @@
 
 Register-HTWorkspace -Key 'Intune' -Title 'Intune' -Icon 'E7F8' -Panel 'devices' -Service 'Graph' `
     -Description 'Urządzenia Intune: szczegóły, zgodność, akcje zdalne (Defender, blokada, wipe), BitLocker i LAPS, raporty' `
-    -Categories @('Urządzenie', 'Akcje zdalne', 'Bezpieczeństwo', 'Autopilot', 'Aplikacje i aktualizacje', 'Porządki', 'Raporty')
+    -Categories @('Migracja', 'Urządzenie', 'Akcje zdalne', 'Bezpieczeństwo', 'Autopilot', 'Aplikacje i aktualizacje', 'Porządki', 'Raporty')
 
 $panel = New-HTTargetPanel -Key 'devices' -Title 'Urządzenia Intune' -Placeholder 'Szukaj (nazwa, użytkownik, numer seryjny, model)…' -EmptyIcon 'E7F8' `
     -EmptyText 'Połącz z Microsoft 365 i kliknij «Wczytaj».' -Describe {
@@ -16,6 +16,69 @@ Add-HTPanelLoader -Panel $panel -Service 'Graph' -Loader { param($p) Get-HTIntun
 Add-HTPanelHint -Panel $panel -Text 'Kropka: zielona - zgodne, czerwona - niezgodne, żółta - stan nieznany lub brak synchronizacji ponad 30 dni.' | Out-Null
 
 function Get-HTDeviceLabel { param($d) [string]$d.DeviceName }
+
+#region Migracja z hybrydy do Entra ID
+function Select-HTIntunePanelDevices {
+    # Zaznacza na liście urządzeń Intune (po lewej) urządzenia z wierszy wyników (kolumna __intuneId) - do akcji na fali urządzeń
+    param([AllowEmptyCollection()][object[]]$Rows = @())
+    $ids = @($Rows | ForEach-Object { if ($_.PSObject.Properties['__intuneId']) { [string]$_.__intuneId } } | Where-Object { $_ })
+    $p = Get-HTPanel 'devices'
+    if (-not $p -or $p.Table.Rows.Count -eq 0) { Show-HTWarning 'Najpierw wczytaj listę urządzeń Intune (przycisk «Wczytaj» po lewej).'; return }
+    $found = 0
+    foreach ($r in $p.Table.Rows) { $hit = $ids -contains [string]$r['Key']; $r['Sel'] = $hit; if ($hit) { $found++ } }
+    Update-HTTargetCount $p
+    Show-HTToast "Zaznaczono na liście urządzeń: $found z $($ids.Count) (pozostałe nie są w Intune)." $(if ($found) { 'ok' } else { 'warn' })
+}
+
+function Add-HTMigrationRowActions {
+    param([Parameter(Mandatory)][hashtable]$Module)
+    Add-HTRowAction -Module $Module -Text 'Zaznacz na liście urządzeń Intune' -Icon 'E8B3' -Action { param($m, $rows) Select-HTIntunePanelDevices -Rows $rows }
+    Add-HTRowAction -Module $Module -Text 'Kopiuj numery seryjne' -Icon 'E8C8' -Action {
+        param($m, $rows)
+        $serials = @($rows | ForEach-Object { [string]$_.'Numer seryjny' } | Where-Object { $_ } | Select-Object -Unique)
+        Set-HTClipboard ($serials -join "`r`n")
+        Show-HTToast "Skopiowano numerów seryjnych: $($serials.Count)." 'ok'
+    }
+    Add-HTRowAction -Module $Module -Text 'Otwórz w portalu Intune' -Icon 'E8A7' -Action {
+        param($m, $rows)
+        foreach ($r in @($rows | Where-Object { $_.__intuneId } | Select-Object -First 5)) { Start-Process "https://intune.microsoft.com/#view/Microsoft_Intune_Devices/DeviceSettingsMenuBlade/~/overview/mdmDeviceId/$($r.__intuneId)" }
+    }
+}
+
+Register-HTModule -Workspace 'Intune' -Category 'Migracja' -Key 'int.mig.devices' -Title 'Stan migracji urządzeń' -Icon 'E7F8' -Service 'Graph' `
+    -Description 'Pulpit migracji z hybrydy do Entra ID: każdy komputer w jednym wierszu - rodzaj dołączenia (hybryda, Entra ID, BYOD), zarządzanie w Intune (także współzarządzanie ConfigMgr), zgodność, ostatnia synchronizacja i logowanie, Windows Autopilot (skrót sprzętowy, group tag, profil) i etap migracji: 1. hybryda bez Intune, 2. hybryda w Intune bez Autopilot, 3. gotowa do migracji, 4. zmigrowana.' -Build {
+    param($m)
+    foreach ($t in @(@('computers', 'Komputery (aktywne)', 'E7F8'), @('hybrid', 'Hybryda / Entra ID', 'E968'), @('intune', 'W Intune', 'E770'), @('autopilot', 'W Autopilot', 'E895'), @('ready', 'Gotowe do migracji', 'E73E'), @('migrated', 'Zmigrowane', 'E930'))) {
+        Add-HTStatTile -Module $m -Key $t[0] -Label $t[1] -Icon $t[2] | Out-Null
+    }
+    $row = Add-HTToolbarRow -Module $m
+    $m.C.Windows = Add-HTCheckBox -Parent $row -Text 'Tylko Windows' -Checked $true
+    Add-HTLabel -Parent $row -Text 'Nieaktywne po (dni):' | Out-Null
+    $m.C.Days = Add-HTNumeric -Parent $row -Value 90 -Minimum 14 -Maximum 3650
+    Add-HTButton -Parent $row -Module $m -Text 'Sprawdź stan' -Icon 'E9D9' -Primary -OnClick {
+        param($m)
+        if (-not (Assert-HTGraphScopes -Scopes @('DeviceManagementServiceConfig.ReadWrite.All') -Feature 'Stan migracji (Windows Autopilot)')) { return }
+        $cache = [hashtable]::Synchronized(@{ Stats = $null })
+        Invoke-HTQuery -Module $m -Name 'Stan migracji urządzeń' -Background -Arguments @{ Windows = (Test-HTChecked $m.C.Windows); Days = [int](Get-HTNum $m.C.Days); Cache = $cache } -ScriptBlock {
+            param($a)
+            $src = Get-HTMigrationSourceData -WindowsOnly:$a.Windows
+            $rows = @(ConvertTo-HTMigrationRows -Entra $src.Entra -Intune $src.Intune -Autopilot $src.Autopilot -StaleDays $a.Days)
+            $a.Cache.Stats = Get-HTMigrationStats -Rows $rows
+            $rows
+        } | Out-Null
+        $s = $cache.Stats
+        if (-not $s) { return }
+        Set-HTStatTile -Module $m -Key 'computers' -Value ([string]$s.Computers) -Label "Komputery (aktywne; nieaktywnych: $($s.Stale))"
+        Set-HTStatTile -Module $m -Key 'hybrid' -Value "$($s.Hybrid) / $($s.Entra)"
+        Set-HTStatTile -Module $m -Key 'intune' -Value "$($s.InIntunePct)%" -Tone $(if ($s.InIntunePct -ge 95) { 'ok' } elseif ($s.InIntunePct -ge 70) { 'warn' } else { 'crit' }) -Label "W Intune ($($s.InIntune); bez Intune: $($s.NoIntune))"
+        Set-HTStatTile -Module $m -Key 'autopilot' -Value "$($s.InAutopilotPct)%" -Tone $(if ($s.InAutopilotPct -ge 95) { 'ok' } elseif ($s.InAutopilotPct -ge 50) { 'warn' } else { 'crit' }) -Label "W Autopilot ($($s.InAutopilot); tylko w Autopilot: $($s.AutopilotOnly))"
+        Set-HTStatTile -Module $m -Key 'ready' -Value ([string]$s.Ready) -Tone $(if ($s.Ready) { 'info' } else { '' })
+        Set-HTStatTile -Module $m -Key 'migrated' -Value "$($s.MigratedPct)%" -Tone $(if ($s.MigratedPct -ge 95) { 'ok' } elseif ($s.MigratedPct -gt 0) { 'info' } else { '' }) -Label "Zmigrowane ($($s.Migrated))"
+    } | Out-Null
+    Add-HTLabel -Parent $row -Hint -Text 'Filtr kolumny «Etap migracji» - np. tylko komputery gotowe do migracji; prawy przycisk - zaznaczenie na liście urządzeń (akcje na fali), numery seryjne.' | Out-Null
+    Add-HTMigrationRowActions -Module $m
+}
+#endregion
 
 #region Urządzenie
 Register-HTModule -Workspace 'Intune' -Category 'Urządzenie' -Key 'int.details' -Title 'Szczegóły' -Icon 'E8A1' `

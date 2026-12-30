@@ -754,3 +754,140 @@ function Remove-HTGpoAnalyticsReport {
     }
 }
 #endregion
+
+#region Migracja z hybrydy do Entra ID - stan urządzeń
+<#
+    Jeden wiersz na komputer z danych Entra ID (rodzaj dołączenia, ostatnie logowanie), Intune (zarządzanie, zgodność,
+    synchronizacja, współzarządzanie ConfigMgr) i Windows Autopilot (skrót sprzętowy, group tag, profil). Etap migracji:
+    hybryda bez Intune -> hybryda w Intune -> hybryda w Autopilot (gotowa do ponownej instalacji) -> Entra ID w Intune.
+#>
+function Get-HTMigrationSourceData {
+    # Dane źródłowe: urządzenia Entra ID, zarządzane urządzenia Intune (beta: rodzaj dołączenia, agent) i Autopilot
+    param([switch]$WindowsOnly)
+    $entraSelect = 'id,deviceId,displayName,operatingSystem,operatingSystemVersion,trustType,isManaged,isCompliant,accountEnabled,approximateLastSignInDateTime,registrationDateTime'
+    $entra = @(Invoke-HTGraphRequest -Uri "devices?`$select=$entraSelect&`$top=999" -All)
+    $intuneSelect = 'id,deviceName,azureADDeviceId,userPrincipalName,operatingSystem,osVersion,complianceState,lastSyncDateTime,serialNumber,model,manufacturer,managementAgent,joinType,autopilotEnrolled,deviceEnrollmentType'
+    $intune = @(Invoke-HTGraphRequest -Uri "deviceManagement/managedDevices?`$select=$intuneSelect" -Beta -All)
+    $autopilot = @(Invoke-HTGraphRequest -Uri 'deviceManagement/windowsAutopilotDeviceIdentities?$top=1000' -All)
+    if ($WindowsOnly) {
+        $entra = @($entra | Where-Object { "$($_.operatingSystem)" -match '^Windows' })
+        $intune = @($intune | Where-Object { "$($_.operatingSystem)" -match '^Windows' })
+    }
+    return [PSCustomObject]@{ Entra = $entra; Intune = $intune; Autopilot = $autopilot }
+}
+
+function ConvertTo-HTMigrationRows {
+    <#
+        Wiersze stanu migracji (funkcja czysta - dane z Get-HTMigrationSourceData). Powiązania: Entra deviceId = Intune
+        azureADDeviceId = Autopilot azureActiveDirectoryDeviceId, a Autopilot z Intune także po numerze seryjnym.
+        -StaleDays: brak logowania / synchronizacji dłużej - komputer nieaktywny (szary).
+    #>
+    param([AllowEmptyCollection()][object[]]$Entra = @(), [AllowEmptyCollection()][object[]]$Intune = @(), [AllowEmptyCollection()][object[]]$Autopilot = @(), [int]$StaleDays = 90)
+    $intuneByEntra = @{}
+    $intuneBySerial = @{}
+    foreach ($d in $Intune) {
+        if ($d.azureADDeviceId -and "$($d.azureADDeviceId)" -ne '00000000-0000-0000-0000-000000000000') { $intuneByEntra[([string]$d.azureADDeviceId).ToLowerInvariant()] = $d }
+        if ($d.serialNumber) { $intuneBySerial[([string]$d.serialNumber).ToUpperInvariant()] = $d }
+    }
+    $apByEntra = @{}
+    $apBySerial = @{}
+    foreach ($a in $Autopilot) {
+        if ($a.azureActiveDirectoryDeviceId) { $apByEntra[([string]$a.azureActiveDirectoryDeviceId).ToLowerInvariant()] = $a }
+        if ($a.serialNumber) { $apBySerial[([string]$a.serialNumber).ToUpperInvariant()] = $a }
+    }
+    $usedIntune = New-Object 'System.Collections.Generic.HashSet[string]'
+    $usedAutopilot = New-Object 'System.Collections.Generic.HashSet[string]'
+    $build = {
+        param($e, $m, $a)
+        if ($m) { [void]$usedIntune.Add([string]$m.id) }
+        if ($a) { [void]$usedAutopilot.Add([string]$a.id) }
+        $trust = if ($e) { [string]$e.trustType } elseif ($m) { switch ([string]$m.joinType) { 'hybridAzureADJoined' { 'ServerAd' } 'azureADJoined' { 'AzureAd' } 'azureADRegistered' { 'Workplace' } default { '' } } } else { '' }
+        $join = switch ($trust) { 'ServerAd' { 'Hybryda (AD + Entra)' } 'AzureAd' { 'Entra ID' } 'Workplace' { 'Zarejestrowane (BYOD)' } default { $(if ($a) { '-' } else { 'nieznane' }) } }
+        $coManaged = $m -and "$($m.managementAgent)" -match '^configurationManager'
+        $idleEntra = if ($e) { Get-HTDaysSince $e.approximateLastSignInDateTime } else { $null }
+        $idleIntune = if ($m) { Get-HTDaysSince $m.lastSyncDateTime } else { $null }
+        $active = @($idleEntra, $idleIntune | Where-Object { $null -ne $_ })
+        $stale = $active.Count -gt 0 -and ($active | Measure-Object -Minimum).Minimum -gt $StaleDays
+        $stage = if (-not $e -and -not $m -and $a) { 'Tylko w Autopilot (czeka na instalację)' }
+        elseif ($trust -eq 'ServerAd' -and -not $m) { '1. Hybryda bez Intune' }
+        elseif ($trust -eq 'ServerAd' -and -not $a) { '2. Hybryda w Intune - brak w Autopilot' }
+        elseif ($trust -eq 'ServerAd') { '3. Hybryda w Autopilot - gotowa do migracji' }
+        elseif ($trust -eq 'AzureAd' -and $m) { '4. Entra ID w Intune - zmigrowany' }
+        elseif ($trust -eq 'AzureAd') { 'Entra ID bez Intune' }
+        elseif ($trust -eq 'Workplace') { 'Zarejestrowane (BYOD)' }
+        else { 'Do sprawdzenia' }
+        $notes = New-Object System.Collections.Generic.List[string]
+        if ($stale) { $notes.Add("nieaktywny ponad $StaleDays dni") }
+        if ($e -and -not $e.accountEnabled) { $notes.Add('wyłączony w Entra ID') }
+        if ($coManaged) { $notes.Add('współzarządzanie z ConfigMgr') }
+        if ($m -and "$($m.complianceState)" -eq 'noncompliant') { $notes.Add('niezgodny') }
+        if ($a -and "$($a.deploymentProfileAssignmentStatus)" -match 'notAssigned|failed') { $notes.Add('Autopilot bez profilu') }
+        $flag = if ($stale -or ($e -and -not $e.accountEnabled)) { 'muted' } elseif ($stage -like '1.*' -or $stage -eq 'Entra ID bez Intune') { 'warn' } elseif ($stage -like '4.*') { 'ok' } else { '' }
+        [PSCustomObject]@{
+            Komputer                    = $(if ($e) { [string]$e.displayName } elseif ($m) { [string]$m.deviceName } else { [string]$a.displayName })
+            'Etap migracji'             = $stage
+            Dołączenie                  = $join
+            Intune                      = [bool]$m
+            Zarządzanie                 = $(if (-not $m) { '' } elseif ($coManaged) { 'Intune + ConfigMgr' } else { 'Intune' })
+            Zgodność                    = $(if ($m) { [string]$m.complianceState } else { '' })
+            'Synchronizacja Intune'     = $(if ($m) { $m.lastSyncDateTime } else { $null })
+            'Logowanie (Entra)'         = $(if ($e) { $e.approximateLastSignInDateTime } else { $null })
+            Autopilot                   = [bool]$a
+            'Group tag'                 = $(if ($a) { [string]$a.groupTag } else { '' })
+            'Profil Autopilot'          = $(if ($a) { [string]$a.deploymentProfileAssignmentStatus } else { '' })
+            Użytkownik                  = $(if ($m) { [string]$m.userPrincipalName } elseif ($a) { [string]$a.userPrincipalName } else { '' })
+            'Numer seryjny'             = $(if ($m) { [string]$m.serialNumber } elseif ($a) { [string]$a.serialNumber } else { '' })
+            Model                       = $(if ($m) { [string]$m.model } elseif ($a) { [string]$a.model } else { '' })
+            System                      = $(if ($e) { "$($e.operatingSystem) $($e.operatingSystemVersion)".Trim() } elseif ($m) { "$($m.operatingSystem) $($m.osVersion)".Trim() } else { '' })
+            Uwagi                       = ($notes -join '; ')
+            __entraId                   = $(if ($e) { [string]$e.id } else { '' })
+            __deviceId                  = $(if ($e) { [string]$e.deviceId } elseif ($m) { [string]$m.azureADDeviceId } else { '' })
+            __intuneId                  = $(if ($m) { [string]$m.id } else { '' })
+            __autopilotId               = $(if ($a) { [string]$a.id } else { '' })
+            __stale                     = [bool]$stale
+            __flag                      = $flag
+        }
+    }
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($e in $Entra) {
+        $key = ([string]$e.deviceId).ToLowerInvariant()
+        $m = $intuneByEntra[$key]
+        $a = $apByEntra[$key]
+        if (-not $a -and $m -and $m.serialNumber) { $a = $apBySerial[([string]$m.serialNumber).ToUpperInvariant()] }
+        $rows.Add((& $build $e $m $a))
+    }
+    foreach ($m in $Intune) {
+        if ($usedIntune.Contains([string]$m.id)) { continue }
+        $a = if ($m.serialNumber) { $apBySerial[([string]$m.serialNumber).ToUpperInvariant()] } else { $null }
+        $rows.Add((& $build $null $m $a))
+    }
+    foreach ($a in $Autopilot) {
+        if ($usedAutopilot.Contains([string]$a.id)) { continue }
+        $rows.Add((& $build $null $null $a))
+    }
+    return @($rows | Sort-Object -Property 'Etap migracji', Komputer)
+}
+
+# Liczby do kafelków stanu migracji
+function Get-HTMigrationStats {
+    param([AllowEmptyCollection()][object[]]$Rows = @())
+    $active = @($Rows | Where-Object { -not $_.__stale })
+    $computers = @($active | Where-Object { $_.Dołączenie -in 'Hybryda (AD + Entra)', 'Entra ID' })
+    $pct = { param([int]$Part, [int]$Total) if ($Total) { [int][Math]::Round(100.0 * $Part / $Total) } else { 0 } }
+    return [ordered]@{
+        Computers      = $computers.Count
+        Hybrid         = @($computers | Where-Object { $_.Dołączenie -eq 'Hybryda (AD + Entra)' }).Count
+        Entra          = @($computers | Where-Object { $_.Dołączenie -eq 'Entra ID' }).Count
+        InIntune       = @($computers | Where-Object { $_.Intune }).Count
+        InIntunePct    = & $pct @($computers | Where-Object { $_.Intune }).Count $computers.Count
+        InAutopilot    = @($computers | Where-Object { $_.Autopilot }).Count
+        InAutopilotPct = & $pct @($computers | Where-Object { $_.Autopilot }).Count $computers.Count
+        Ready          = @($active | Where-Object { $_.'Etap migracji' -like '3.*' }).Count
+        Migrated       = @($active | Where-Object { $_.'Etap migracji' -like '4.*' }).Count
+        MigratedPct    = & $pct @($active | Where-Object { $_.'Etap migracji' -like '4.*' }).Count $computers.Count
+        NoIntune       = @($active | Where-Object { $_.'Etap migracji' -like '1.*' -or $_.'Etap migracji' -eq 'Entra ID bez Intune' }).Count
+        Stale          = @($Rows | Where-Object { $_.__stale }).Count
+        AutopilotOnly  = @($Rows | Where-Object { $_.'Etap migracji' -like 'Tylko w Autopilot*' }).Count
+    }
+}
+#endregion
