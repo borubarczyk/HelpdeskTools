@@ -52,6 +52,12 @@ Describe "Język interfejsu: tłumaczenie tekstów" {
         ConvertTo-HTLocalText "Zgłoś problem`nZaznaczono: 2." | Should -Be "Report a problem`nSelected: 2."
     }
 
+    It "etykieta z dwukropkiem tłumaczona jak tekst bez niego" {
+        ConvertTo-HTLocalText 'Skrzynki:' | Should -Be 'Mailboxes:'
+        ConvertTo-HTLocalText 'Raport:' | Should -Be 'Report:'
+        ConvertTo-HTLocalText 'Nieznane:' | Should -Be 'Nieznane:'
+    }
+
     It "lista języków: polski i słowniki z folderu" {
         $langs = @(Get-HTLanguages)
         $langs[0].Code | Should -Be 'pl'
