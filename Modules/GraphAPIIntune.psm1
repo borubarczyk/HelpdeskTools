@@ -648,3 +648,109 @@ function Remove-HTEntraDevice {
     Invoke-HTGraphRequest -Uri "devices/$Id" -Method DELETE | Out-Null
 }
 #endregion
+
+#region Analiza zasad grupy (Group Policy analytics) - raporty GPO zaimportowane do Intune
+<#
+    Raporty «Analiza zasad grupy» (beta: deviceManagement/groupPolicyMigrationReports) - obiekty GPO z Active Directory
+    przeanalizowane pod kątem przeniesienia do Intune. Lista GPO (plik Excel albo CSV: Nazwa, Aktywna, Id) wskazuje raporty
+    nieaktywnych GPO do usunięcia. Usuwane są wyłącznie raporty w Intune - GPO w Active Directory i inne obiekty Intune
+    zostają bez zmian (DeviceManagementConfiguration.ReadWrite.All, rola Intune Administrator).
+#>
+function Get-HTGpoAnalyticsReports {
+    # Wszystkie raporty (stronicowanie @odata.nextLink)
+    return @(Invoke-HTGraphRequest -Uri 'deviceManagement/groupPolicyMigrationReports' -Beta -All)
+}
+
+# Identyfikator GPO do porównania: bez nawiasów {} i spacji, małe litery
+function ConvertTo-HTGpoId {
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    return ([string]$Value).Trim().Trim('{', '}').Trim().ToLowerInvariant()
+}
+
+# Kolumna «Aktywna» listy GPO: Tak / True / 1 / AllSettingsEnabled -> $true, Nie / False / 0 / AllSettingsDisabled -> $false, inne -> $null
+function ConvertTo-HTGpoActive {
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    $v = ([string]$Value).Trim().ToLowerInvariant()
+    if ($v -in 'tak', 'true', '1', 'yes', 'y', 'prawda', 'aktywna', 'włączona', 'wlaczona', 'enabled', 'active', 'allsettingsenabled', 'usersettingsdisabled', 'computersettingsdisabled') { return $true }
+    if ($v -in 'nie', 'false', '0', 'no', 'n', 'fałsz', 'falsz', 'nieaktywna', 'wyłączona', 'wylaczona', 'disabled', 'inactive', 'allsettingsdisabled') { return $false }
+    return $null
+}
+
+function Import-HTGpoList {
+    <#
+        Lista GPO z pliku Excel (.xlsx) albo CSV (separator ; albo ,): kolumny Nazwa (Name, DisplayName), Aktywna (Active,
+        Enabled, GpoStatus z Get-GPO), Id (GUID, GpoId). Zwraca Map (Id bez {} małymi literami -> Name, Active, ActiveText),
+        Count, Inactive, Invalid (wiersze bez poprawnego Id) i File.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $rows = @(Import-HTCsvFile -Path $Path)
+    if ($rows.Count -eq 0) { throw 'Lista GPO jest pusta.' }
+    $props = @($rows[0].PSObject.Properties.Name)
+    $pick = { param([string[]]$Names) foreach ($n in $Names) { $hit = @($props | Where-Object { $_ -ieq $n })[0]; if ($hit) { return $hit } }; return $null }
+    $idColumn = & $pick @('Id', 'GUID', 'GpoId', 'GPO Id', 'Identyfikator', 'GroupPolicyObjectId')
+    $nameColumn = & $pick @('Nazwa', 'Name', 'DisplayName', 'Nazwa GPO', 'GPO')
+    $activeColumn = & $pick @('Aktywna', 'Active', 'Enabled', 'Włączona', 'GpoStatus', 'Status')
+    if (-not $idColumn) { throw "W pliku nie ma kolumny z identyfikatorem GPO (Id). Kolumny pliku: $($props -join ', ')" }
+    if (-not $activeColumn) { throw "W pliku nie ma kolumny «Aktywna» (Tak / Nie, True / False). Kolumny pliku: $($props -join ', ')" }
+    $map = @{}
+    $invalid = New-Object System.Collections.Generic.List[string]
+    $line = 1
+    foreach ($r in $rows) {
+        $line++
+        $id = ConvertTo-HTGpoId $r.$idColumn
+        if ($id -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $invalid.Add("wiersz $($line): Id «$($r.$idColumn)»"); continue }
+        $map[$id] = [PSCustomObject]@{ Name = $(if ($nameColumn) { [string]$r.$nameColumn } else { '' }); Active = (ConvertTo-HTGpoActive $r.$activeColumn); ActiveText = [string]$r.$activeColumn }
+    }
+    return [PSCustomObject]@{ Map = $map; Count = $map.Count; Inactive = @($map.Values | Where-Object { $_.Active -eq $false }).Count; Invalid = $invalid.ToArray(); File = (Split-Path -Path $Path -Leaf) }
+}
+
+<#
+    Wiersze raportów z dopasowaniem do listy GPO (groupPolicyObjectId = Id z listy, bez {} i wielkości liter):
+    «GPO nieaktywna - do usunięcia» (wyróżnione), «Brak na liście GPO» (wyszarzone - nie są usuwane), «GPO aktywna».
+#>
+function ConvertTo-HTGpoAnalyticsRows {
+    param([AllowEmptyCollection()][object[]]$Reports = @(), $GpoList = $null)
+    foreach ($r in @($Reports | Where-Object { $_ })) {
+        $id = ConvertTo-HTGpoId $r.groupPolicyObjectId
+        $gpo = if ($GpoList -and $id -and $GpoList.Map.ContainsKey($id)) { $GpoList.Map[$id] } else { $null }
+        $state = if (-not $GpoList) { '' } elseif (-not $gpo) { 'Brak na liście GPO' } elseif ($gpo.Active -eq $false) { 'GPO nieaktywna - do usunięcia' } elseif ($gpo.Active -eq $true) { 'GPO aktywna' } else { "Nieznany stan «$($gpo.ActiveText)»" }
+        [PSCustomObject]@{
+            Raport                     = [string]$r.displayName
+            'Id GPO'                   = $id
+            'Jednostka (OU)'           = [string]$r.ouDistinguishedName
+            'Połączona w AD'           = $r.targetedInActiveDirectory
+            'Ustawień'                 = $r.totalSettingsCount
+            'Obsługiwane w Intune (%)' = $r.supportedSettingsPercent
+            'Gotowość migracji'        = [string]$r.migrationReadiness
+            Utworzono                  = $r.createdDateTime
+            Zmieniono                  = $r.lastModifiedDateTime
+            'GPO na liście'            = $(if ($gpo) { $gpo.Name } else { '' })
+            'Stan wg listy'            = $state
+            __reportId                 = [string]$r.id
+            __inactive                 = [bool]($gpo -and $gpo.Active -eq $false)
+            __flag                     = $(if ($gpo -and $gpo.Active -eq $false) { 'warn' } elseif ($GpoList -and -not $gpo) { 'muted' } else { '' })
+        }
+    }
+}
+
+function Remove-HTGpoAnalyticsReport {
+    <#
+        Usunięcie raportu «Analiza zasad grupy» z Intune (GPO w Active Directory bez zmian). Ograniczenie liczby zapytań (429) -
+        ponowienie z przerwą; brak uprawnień (403) - zrozumiały komunikat; raport już usunięty (404) - bez błędu.
+    #>
+    param([Parameter(Mandatory)][string]$Id, [int]$MaxAttempts = 4, [int]$WaitSeconds = 10)
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            Invoke-HTGraphRequest -Uri "deviceManagement/groupPolicyMigrationReports/$([uri]::EscapeDataString($Id))" -Method DELETE -Beta | Out-Null
+            return 'Usunięto'
+        }
+        catch {
+            $message = "$($_.Exception.Message)"
+            if ($message -match '\b429\b|TooManyRequests|throttl' -and $attempt -lt $MaxAttempts) { Start-Sleep -Seconds ([Math]::Min(60, $WaitSeconds * $attempt)); continue }
+            if ($message -match '\b403\b|Forbidden|Authorization_RequestDenied|AccessDenied') { throw [System.UnauthorizedAccessException]::new("Brak uprawnień do usunięcia raportu - wymagana rola Intune Administrator i uprawnienie DeviceManagementConfiguration.ReadWrite.All ($message)") }
+            if ($message -match '\b404\b|NotFound|ResourceNotFound') { return 'Już usunięty' }
+            throw
+        }
+    }
+}
+#endregion

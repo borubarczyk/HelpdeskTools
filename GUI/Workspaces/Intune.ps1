@@ -472,6 +472,70 @@ Register-HTModule -Workspace 'Intune' -Category 'Porządki' -Key 'int.duplicates
     }
 }
 
+Register-HTModule -Workspace 'Intune' -Category 'Porządki' -Key 'int.gpanalytics' -Title 'Analiza zasad grupy (GPO)' -Icon 'E8A5' -Service 'Graph' `
+    -Description 'Raporty «Analiza zasad grupy» (Group Policy analytics) - GPO z Active Directory zaimportowane do Intune. Lista GPO z pliku Excel albo CSV (kolumny Nazwa, Aktywna, Id) wskazuje raporty nieaktywnych GPO do usunięcia; raporty bez dopasowania na liście nie są usuwane. Usuwane są tylko raporty w Intune - GPO w Active Directory i inne obiekty Intune zostają bez zmian (rola Intune Administrator).' -Build {
+    param($m)
+    $row = Add-HTToolbarRow -Module $m
+    Add-HTButton -Parent $row -Module $m -Text 'Pobierz raporty' -Icon 'E72C' -Primary -OnClick {
+        param($m)
+        Invoke-HTQuery -Module $m -Name 'Analiza zasad grupy' -Background -Arguments @{ List = $m.Data.GpoList } -ScriptBlock { param($a) ConvertTo-HTGpoAnalyticsRows -Reports @(Get-HTGpoAnalyticsReports) -GpoList $a.List } | Out-Null
+        $rows = @($m.Table.Rows | ForEach-Object { $_['__obj'] } | Where-Object { $_ -isnot [System.DBNull] })
+        if ($m.Data.GpoList -and $rows.Count) { Set-HTStatus -Text "Raportów: $($rows.Count) - nieaktywnych GPO (do usunięcia): $(@($rows | Where-Object { $_.__inactive }).Count), bez dopasowania na liście: $(@($rows | Where-Object { $_.'Stan wg listy' -eq 'Brak na liście GPO' }).Count)" }
+    } | Out-Null
+    Add-HTLabel -Parent $row -Hint -Text 'Podgląd: niczego nie zmienia. Żółte - raport nieaktywnej GPO, szare - GPO spoza listy (nie usuwane).' | Out-Null
+    $row2 = Add-HTToolbarRow -Module $m -Title 'Lista GPO'
+    Add-HTButton -Parent $row2 -Module $m -Text 'Wczytaj listę GPO…' -Icon 'E8E5' -ToolTip 'Excel (.xlsx) albo CSV: Nazwa, Aktywna (Tak/Nie), Id (GUID, z {} albo bez)' -OnClick {
+        param($m)
+        $path = Select-HTOpenFile -Title 'Lista GPO (Nazwa, Aktywna, Id)' -Filter 'Excel lub CSV (*.xlsx;*.csv)|*.xlsx;*.csv|Excel (*.xlsx)|*.xlsx|CSV (*.csv)|*.csv'
+        if (-not $path) { return }
+        try { $list = Import-HTGpoList -Path $path } catch { Show-HTError 'Nie wczytano listy GPO.' $_; return }
+        $m.Data.GpoList = $list
+        $m.C.ListInfo.Text = "Lista: $($list.File) - GPO: $($list.Count), nieaktywnych: $($list.Inactive)$(if ($list.Invalid.Count) { ", pominięte wiersze bez poprawnego Id: $($list.Invalid.Count)" })"
+        if ($list.Invalid.Count) { Write-Log -Message "Lista GPO $($list.File): pominięte wiersze - $(@($list.Invalid | Select-Object -First 20) -join '; ')" -Type 'Warn' }
+        Invoke-HTModulePrimary $m
+    } | Out-Null
+    Add-HTButton -Parent $row2 -Module $m -Text 'Bez listy' -Icon 'E894' -ToolTip 'Raporty bez dopasowania do listy GPO' -OnClick {
+        param($m)
+        $m.Data.GpoList = $null
+        $m.C.ListInfo.Text = 'Lista GPO: nie wczytano'
+        Invoke-HTModulePrimary $m
+    } | Out-Null
+    $m.C.ListInfo = Add-HTLabel -Parent $row2 -Hint -Text 'Lista GPO: nie wczytano'
+    $row3 = Add-HTToolbarRow -Module $m -Title 'Usuwanie raportów'
+    Add-HTButton -Parent $row3 -Module $m -Text 'Zaznacz raporty nieaktywnych GPO' -Icon 'E8B3' -OnClick {
+        param($m)
+        if (-not $m.Data.GpoList) { Show-HTWarning 'Najpierw wczytaj listę GPO (kolumny Nazwa, Aktywna, Id).'; return }
+        $count = Select-HTResultRows -Module $m -Where { param($o) [bool]$o.__inactive }
+        Show-HTToast $(if ($count) { "Zaznaczono raporty nieaktywnych GPO: $count - «Usuń zaznaczone raporty…»." } else { 'Brak raportów nieaktywnych GPO.' }) $(if ($count) { 'ok' } else { 'info' })
+    } | Out-Null
+    Add-HTButton -Parent $row3 -Module $m -Text 'Usuń zaznaczone raporty…' -Icon 'E74D' -Danger -OnClick { param($m) Remove-HTGpoAnalyticsInteractive -Module $m -Rows @(Get-HTResultSelection -Module $m) } | Out-Null
+    Add-HTLabel -Parent $row3 -Hint -Text 'Wszystkie raporty: Ctrl+A w wynikach, potem «Usuń zaznaczone raporty…».' | Out-Null
+    $m.ResultHint = 'Prawy przycisk - usunięcie raportu, kopiowanie Id GPO; GPO w Active Directory zostają bez zmian'
+    Add-HTRowAction -Module $m -Text 'Usuń raport' -Icon 'E74D' -Danger -Action { param($m, $rows) Remove-HTGpoAnalyticsInteractive -Module $m -Rows $rows }
+    Add-HTRowAction -Module $m -Text 'Kopiuj Id GPO' -Icon 'E8C8' -Action { param($m, $rows) Set-HTClipboard (@($rows | ForEach-Object { $_.'Id GPO' }) -join "`r`n"); Show-HTToast "Skopiowano: $(@($rows).Count)." 'ok' }
+}
+
+function Remove-HTGpoAnalyticsInteractive {
+    # Usunięcie zaznaczonych raportów z potwierdzeniem (wpisanie USUŃ); przy wczytanej liście GPO - pominięcie raportów spoza listy i aktywnych GPO
+    param([Parameter(Mandatory)][hashtable]$Module, [AllowEmptyCollection()][object[]]$Rows = @())
+    $rows = @($Rows | Where-Object { $_ -and $_.PSObject.Properties['__reportId'] -and $_.__reportId })
+    if ($rows.Count -eq 0) { Show-HTWarning 'Zaznacz raporty w wynikach (albo «Zaznacz raporty nieaktywnych GPO»).'; return }
+    $summary = New-Object System.Collections.Generic.List[string]
+    if ($Module.Data.GpoList) {
+        $skippedMissing = @($rows | Where-Object { $_.'Stan wg listy' -eq 'Brak na liście GPO' })
+        $skippedActive = @($rows | Where-Object { -not $_.__inactive -and $_.'Stan wg listy' -ne 'Brak na liście GPO' })
+        $rows = @($rows | Where-Object { $_.__inactive })
+        if ($skippedMissing.Count) {
+            $summary.Add("Pominięte - brak na liście GPO ($($skippedMissing.Count)): $(@($skippedMissing | Select-Object -First 10 | ForEach-Object { $_.Raport }) -join ', ')$(if ($skippedMissing.Count -gt 10) { ' …' })")
+            Write-Log -Message "Analiza zasad grupy - pominięte raporty bez dopasowania na liście GPO: $(@($skippedMissing | ForEach-Object { "$($_.Raport) ($($_.'Id GPO'))" }) -join '; ')" -Type 'Info'
+        }
+        if ($skippedActive.Count) { $summary.Add("Pominięte - GPO aktywne albo o nieznanym stanie: $($skippedActive.Count)") }
+        if ($rows.Count -eq 0) { Show-HTWarning ("Wśród zaznaczonych nie ma raportów nieaktywnych GPO - nic do usunięcia.`n`n" + ($summary -join "`n")); return }
+    }
+    $summary.Add('Usuwane są tylko raporty w Intune - GPO w Active Directory zostają bez zmian. Raport można później zaimportować ponownie (kopia GPO).')
+    Invoke-HTRowAction -Module $Module -Name 'Usunięcie raportu analizy zasad grupy' -Rows $rows -Danger -TypeToConfirm 'USUŃ' -Summary $summary.ToArray() -Confirm "Usunąć raporty analizy zasad grupy z Intune ($($rows.Count))?" -Label { param($r) "$($r.Raport) ($($r.'Id GPO'))" } -Action { param($r) Remove-HTGpoAnalyticsReport -Id $r.__reportId } -Refresh { param($m) Invoke-HTModulePrimary $m }
+}
+
 Register-HTModule -Workspace 'Intune' -Category 'Porządki' -Key 'int.staleentra' -Title 'Nieaktywne urządzenia Entra ID' -Icon 'E916' -Service 'Graph' `
     -Description 'Obiekty urządzeń w Entra ID bez logowania od N dni. Zalecane: najpierw wyłącz, po okresie obserwacji usuń. Urządzenia hybrydowe usuwaj w lokalnym AD (synchronizacja).' -Build {
     param($m)

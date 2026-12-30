@@ -920,3 +920,66 @@ Describe "Przegląd logowań: wnioski «Wymaga uwagi» i liczby" {
         $s.FailedPercent | Should -Be 0
     }
 }
+
+Describe "Intune: analiza zasad grupy (raporty GPO)" {
+    BeforeAll {
+        $script:Reports = @(
+            [PSCustomObject]@{ id = 'r1'; displayName = 'Mapowanie dysków'; groupPolicyObjectId = '{AAAAAAAA-1111-2222-3333-444444444444}'; ouDistinguishedName = 'OU=Komputery,DC=firma,DC=local'; totalSettingsCount = 12; supportedSettingsPercent = 75; migrationReadiness = 'partial'; targetedInActiveDirectory = $true }
+            [PSCustomObject]@{ id = 'r2'; displayName = 'Stara zasada'; groupPolicyObjectId = 'bbbbbbbb-1111-2222-3333-444444444444'; totalSettingsCount = 3; supportedSettingsPercent = 100; migrationReadiness = 'complete'; targetedInActiveDirectory = $false }
+            [PSCustomObject]@{ id = 'r3'; displayName = 'Spoza listy'; groupPolicyObjectId = 'cccccccc-1111-2222-3333-444444444444' }
+        )
+    }
+
+    It "lista GPO z pliku: kolumny po polsku albo z Get-GPO, Id z {} i bez, Aktywna Tak/Nie, wiersze bez Id pominięte" {
+        $csv = Join-Path $TestDrive 'lista.csv'
+        Set-Content -LiteralPath $csv -Encoding utf8 -Value @('Nazwa;Aktywna;Id', 'Mapowanie dysków;Tak;aaaaaaaa-1111-2222-3333-444444444444', 'Stara zasada;False;{BBBBBBBB-1111-2222-3333-444444444444}', 'Zła;Nie;brak-id')
+        $list = Import-HTGpoList -Path $csv
+        $list.Count | Should -Be 2
+        $list.Inactive | Should -Be 1
+        $list.Invalid.Count | Should -Be 1
+        $list.Map['bbbbbbbb-1111-2222-3333-444444444444'].Active | Should -BeFalse
+        $en = Join-Path $TestDrive 'gpo.csv'
+        Set-Content -LiteralPath $en -Encoding utf8 -Value @('DisplayName,Id,GpoStatus', 'A,{AAAAAAAA-1111-2222-3333-444444444444},AllSettingsDisabled', 'B,bbbbbbbb-1111-2222-3333-444444444444,UserSettingsDisabled')
+        $l2 = Import-HTGpoList -Path $en
+        $l2.Map['aaaaaaaa-1111-2222-3333-444444444444'].Active | Should -BeFalse
+        $l2.Map['bbbbbbbb-1111-2222-3333-444444444444'].Active | Should -BeTrue
+        $bad = Join-Path $TestDrive 'bad.csv'
+        Set-Content -LiteralPath $bad -Encoding utf8 -Value @('Nazwa;Id', 'X;aaaaaaaa-1111-2222-3333-444444444444')
+        { Import-HTGpoList -Path $bad } | Should -Throw '*Aktywna*'
+    }
+
+    It "dopasowanie raportów do listy: nieaktywna - do usunięcia, spoza listy - wyszarzona, bez listy - bez stanu" {
+        $csv = Join-Path $TestDrive 'lista2.csv'
+        Set-Content -LiteralPath $csv -Encoding utf8 -Value @('Nazwa;Aktywna;Id', 'Mapowanie dysków;Tak;{aaaaaaaa-1111-2222-3333-444444444444}', 'Stara zasada;Nie;BBBBBBBB-1111-2222-3333-444444444444')
+        $rows = @(ConvertTo-HTGpoAnalyticsRows -Reports $script:Reports -GpoList (Import-HTGpoList -Path $csv))
+        $rows[0].'Id GPO' | Should -Be 'aaaaaaaa-1111-2222-3333-444444444444'
+        $rows[0].'Stan wg listy' | Should -Be 'GPO aktywna'
+        $rows[0].__inactive | Should -BeFalse
+        $rows[1].'Stan wg listy' | Should -Be 'GPO nieaktywna - do usunięcia'
+        $rows[1].__inactive | Should -BeTrue
+        $rows[1].__flag | Should -Be 'warn'
+        $rows[2].'Stan wg listy' | Should -Be 'Brak na liście GPO'
+        $rows[2].__flag | Should -Be 'muted'
+        $plain = @(ConvertTo-HTGpoAnalyticsRows -Reports $script:Reports)
+        $plain[1].'Stan wg listy' | Should -Be ''
+        $plain[1].__inactive | Should -BeFalse
+    }
+
+    It "pobieranie ze stronicowaniem (beta) i usuwanie: 429 - ponowienie, 404 - już usunięty, 403 - komunikat o uprawnieniach" {
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest { $script:Reports } -ParameterFilter { $Method -ne 'DELETE' }
+        @(Get-HTGpoAnalyticsReports).Count | Should -Be 3
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -eq 'deviceManagement/groupPolicyMigrationReports' -and $Beta -and $All }
+
+        $script:calls = 0
+        Mock -ModuleName GraphAPIIntune Start-Sleep { }
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest { $script:calls++; if ($script:calls -lt 3) { throw 'Response status code does not indicate success: 429 (Too Many Requests).' } } -ParameterFilter { $Method -eq 'DELETE' }
+        Remove-HTGpoAnalyticsReport -Id 'r2' | Should -Be 'Usunięto'
+        $script:calls | Should -Be 3
+        Should -Invoke -ModuleName GraphAPIIntune Invoke-HTGraphRequest -ParameterFilter { $Method -eq 'DELETE' -and $Beta -and $Uri -eq 'deviceManagement/groupPolicyMigrationReports/r2' }
+
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest { throw 'Response status code does not indicate success: NotFound (Not Found).' } -ParameterFilter { $Method -eq 'DELETE' }
+        Remove-HTGpoAnalyticsReport -Id 'r9' | Should -Be 'Już usunięty'
+        Mock -ModuleName GraphAPIIntune Invoke-HTGraphRequest { throw 'Response status code does not indicate success: Forbidden (Forbidden).' } -ParameterFilter { $Method -eq 'DELETE' }
+        { Remove-HTGpoAnalyticsReport -Id 'r1' } | Should -Throw '*Intune Administrator*'
+    }
+}

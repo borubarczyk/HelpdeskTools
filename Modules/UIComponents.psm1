@@ -4942,6 +4942,20 @@ function Add-HTResultRows {
     Update-HTUi
 }
 
+function Select-HTResultRows {
+    # Zaznacza w tabeli wyników widoczne wiersze, których obiekt spełnia warunek -Where { param($obj) }; zwraca liczbę
+    param([Parameter(Mandatory)][hashtable]$Module, [Parameter(Mandatory)][scriptblock]$Where)
+    $grid = $Module.Grid
+    if (-not $grid) { return 0 }
+    $grid.UnselectAll()
+    $count = 0
+    foreach ($drv in @($Module.View | ForEach-Object { $_ })) {
+        $o = $drv.Row['__obj']
+        if ($o -isnot [System.DBNull] -and (& $Where $o)) { [void]$grid.SelectedItems.Add($drv); $count++ }
+    }
+    return $count
+}
+
 function Get-HTResultSelection {
     # Oryginalne obiekty zaznaczonych wierszy tabeli wyników
     param([Parameter(Mandatory)][hashtable]$Module, [switch]$AllVisible)
