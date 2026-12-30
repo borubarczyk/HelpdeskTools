@@ -2423,14 +2423,19 @@ $script:LoginWatchdogScript = {
         </Border>
         <StackPanel Grid.Column="1" Margin="14,0,0,0" VerticalAlignment="Center">
           <TextBlock Name="title" FontSize="16" FontWeight="SemiBold" Foreground="White" TextWrapping="Wrap"/>
-          <TextBlock Text="Dokończ logowanie w karcie przeglądarki." Foreground="#8791A5" Margin="0,3,0,0" TextWrapping="Wrap"/>
+          <TextBlock Name="sub" Text="Dokończ logowanie w karcie przeglądarki." Foreground="#8791A5" Margin="0,3,0,0" TextWrapping="Wrap"/>
         </StackPanel>
       </Grid>
+      <Border Name="codeBox" Visibility="Collapsed" Margin="0,16,0,0" Padding="10,8" CornerRadius="8" Background="#0B0F14" BorderBrush="#2E3747" BorderThickness="1">
+        <TextBox Name="code" IsReadOnly="True" Text="…" FontFamily="Consolas" FontSize="28" FontWeight="SemiBold" Foreground="#8CB0FF" Background="Transparent" BorderThickness="0" HorizontalContentAlignment="Center"/>
+      </Border>
       <TextBlock Name="info" TextWrapping="Wrap" Foreground="#C9D0DC" Margin="0,16,0,0" LineHeight="19"
                  Text="Jeśli karta została zamknięta albo logowanie się nie udało, kliknij «Anuluj logowanie» i połącz się ponownie."/>
       <ProgressBar Name="bar" Height="6" Margin="0,16,0,0" IsIndeterminate="True" Foreground="#4C7DF0" Background="#262D39" BorderThickness="0"/>
       <TextBlock Name="time" Foreground="#5E6779" FontSize="12" Margin="0,6,0,0"/>
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+        <Button Name="open" Content="Otwórz stronę" Padding="14,6" Margin="0,0,10,0" Visibility="Collapsed" Background="#262D39" Foreground="#E4E8EF" BorderBrush="#3A4252"/>
+        <Button Name="copy" Content="Kopiuj kod" Padding="14,6" Margin="0,0,10,0" Visibility="Collapsed" Background="#262D39" Foreground="#E4E8EF" BorderBrush="#3A4252"/>
         <Button Name="kill" Content="Zamknij program" Padding="16,6" MinWidth="140" Margin="0,0,10,0" Visibility="Collapsed" Background="#262D39" Foreground="#E4E8EF" BorderBrush="#3A4252"
                 ToolTip="Kończy program - logowanie zablokowało okno programu. Po zamknięciu uruchom program ponownie."/>
         <Button Name="cancel" Content="Anuluj logowanie" Padding="16,6" MinWidth="140" Background="#3A1F25" Foreground="#FF8A95" BorderBrush="#5A2A33"/>
@@ -2448,6 +2453,26 @@ $script:LoginWatchdogScript = {
     $cancelButton = $w.FindName('cancel')
     $killButton = $w.FindName('kill')
     $info = $w.FindName('info')
+    $codeText = $w.FindName('code')
+    $openButton = $w.FindName('open')
+    $copyButton = $w.FindName('copy')
+
+    # Sposób logowania: karta przeglądarki (anulowanie przez nasłuch MSAL), okno Windows (WAM) albo kod w przeglądarce
+    switch ($State.Mode) {
+        'Wam' {
+            $w.FindName('sub').Text = 'Dokończ logowanie w oknie Windows «Zaloguj się».'
+            $info.Text = "Okno logowania Windows może otworzyć się pod oknem programu - sprawdź pasek zadań. W pytaniu «Zalogować do wszystkich aplikacji…?» wybierz «Nie, tylko w tej aplikacji» - konto nie zostanie dodane do Windows, a komputer nie zostanie zarejestrowany w organizacji.`n`nAnulowanie: zamknij okno «Zaloguj się». Logowanie w przeglądarce: Ustawienia > Microsoft 365 i Exchange > «Logowanie»."
+        }
+        'DeviceCode' {
+            $w.FindName('sub').Text = 'Wpisz kod na stronie logowania Microsoft w przeglądarce.'
+            $w.FindName('codeBox').Visibility = 'Visible'
+            $info.Text = 'Czekam na kod logowania…'
+            $openButton.Visibility = 'Visible'
+            $copyButton.Visibility = 'Visible'
+            $openButton.add_Click({ if ($State.DeviceUrl) { try { Start-Process $State.DeviceUrl } catch { $info.Text = "Nie otwarto przeglądarki: $($_.Exception.Message)" } } })
+            $copyButton.add_Click({ if ($State.DeviceCode) { try { [System.Windows.Clipboard]::SetText([string]$State.DeviceCode); $info.Text = "Skopiowano kod $($State.DeviceCode) - wklej go (Ctrl+V) na stronie logowania." } catch { Write-Verbose $_ } } })
+        }
+    }
 
     # Nowe porty nasłuchu od początku logowania: programu albo http.sys (PID 4), na pętli zwrotnej lub wszystkich adresach
     $findPorts = {
@@ -2462,7 +2487,10 @@ $script:LoginWatchdogScript = {
     # Anulowanie nie przerwało logowania - ponowna próba albo zamknięcie programu
     $showEscape = {
         $State.EscapeShown = $true
-        $info.Text = if ($State.CancelSent -gt 0) {
+        $info.Text = if ($State.Mode -eq 'Wam') {
+            'Okna logowania Windows nie da się zamknąć z programu - zamknij okno «Zaloguj się» (X) albo dokończ w nim logowanie. Jeśli go nie widać, sprawdź pasek zadań (bywa pod oknem programu). Gdy okna nie ma, a program dalej czeka - zamknij program i uruchom go ponownie; logowanie w przeglądarce: Ustawienia > Microsoft 365 i Exchange > «Logowanie».'
+        }
+        elseif ($State.CancelSent -gt 0) {
             'Program wysłał anulowanie, ale logowanie nadal trwa. Spróbuj ponownie albo zamknij program i uruchom go jeszcze raz (okno programu jest zablokowane do końca logowania).'
         }
         else {
@@ -2477,6 +2505,14 @@ $script:LoginWatchdogScript = {
     $sendCancel = {
         param([string]$Reason)
         if ($State.Sending) { return }
+        # Kod w przeglądarce: logowanie działa w wątku w tle - program przerywa je sam (Invoke-HTDeviceCodeLogin)
+        if ($State.Mode -eq 'DeviceCode') {
+            $State.Cancelled = $true
+            if (-not $State.Reason) { $State.Reason = $Reason }
+            $cancelButton.IsEnabled = $false
+            $info.Text = 'Anulowanie logowania…'
+            return
+        }
         $State.Sending = $true
         $State.Attempts = [int]$State.Attempts + 1
         try {
@@ -2509,6 +2545,11 @@ $script:LoginWatchdogScript = {
     $timer.Interval = [TimeSpan]::FromMilliseconds(500)
     $timer.add_Tick({
             if ($State.Done) { $timer.Stop(); $State.Closing = $true; $w.Close(); return }
+            if ($State.Mode -eq 'DeviceCode' -and $State.DeviceCode -and $State.ShownCode -ne $State.DeviceCode) {
+                $State.ShownCode = [string]$State.DeviceCode
+                $codeText.Text = $State.ShownCode
+                $info.Text = "Strona $($State.DeviceUrl) jest otwarta w przeglądarce, a kod - w schowku: wklej go (Ctrl+V), wybierz konto i zaloguj się. Kod jest ważny kilkanaście minut."
+            }
             $left = [int]($State.TimeoutSeconds - ((Get-Date) - $started).TotalSeconds)
             if ($left -le 0 -and -not $State.Cancelled) { & $sendCancel 'timeout' }
             # Anulowanie wysłane, a logowanie po 15 s nadal trwa - pokaż wyjście awaryjne
@@ -2534,12 +2575,14 @@ $script:LoginWatchdogScript = {
 }
 
 function Start-HTLoginWatchdog {
-    param([string]$Title, [int]$TimeoutSeconds = 300)
+    # -Mode: Browser (karta przeglądarki), Wam (okno logowania Windows) albo DeviceCode (kod w przeglądarce)
+    param([string]$Title, [int]$TimeoutSeconds = 300, [ValidateSet('Browser', 'Wam', 'DeviceCode')][string]$Mode = 'Browser')
     # Porty nasłuchu programu i http.sys (PID 4) sprzed logowania - nowy port po starcie logowania to nasłuch MSAL
     $base = @()
     try { $base = @(Get-NetTCPConnection -OwningProcess @($PID, 4) -State Listen -ErrorAction Stop | ForEach-Object { [int]$_.LocalPort } | Select-Object -Unique) } catch { $base = @() }
     $state = [hashtable]::Synchronized(@{
-            Title = $Title; TimeoutSeconds = [Math]::Max(30, $TimeoutSeconds); ProcessId = $PID; BasePorts = $base
+            Title = $Title; TimeoutSeconds = [Math]::Max(30, $TimeoutSeconds); ProcessId = $PID; BasePorts = $base; Mode = $Mode
+            DeviceCode = ''; DeviceUrl = ''; ShownCode = ''
             Done = $false; Closing = $false; Cancelled = $false; Reason = ''; CancelSent = 0; CancelAt = $null; Sending = $false
             EscapeShown = $false; Killed = $false; Window = $null; Dispatcher = $null
         })
@@ -2591,11 +2634,11 @@ function Invoke-HTInteractiveLogin {
         Wykonuje blok logowania (Connect-*) z oknem «Trwa logowanie» (Anuluj + limit czasu).
         Anulowanie lub przekroczenie czasu kończy się wyjątkiem OperationCanceledException.
     #>
-    param([Parameter(Mandatory)][scriptblock]$ScriptBlock, [string]$Title = 'Microsoft 365', [int]$TimeoutSeconds = 0)
+    param([Parameter(Mandatory)][scriptblock]$ScriptBlock, [string]$Title = 'Microsoft 365', [int]$TimeoutSeconds = 0, [ValidateSet('Browser', 'Wam')][string]$Mode = 'Browser')
     if ($TimeoutSeconds -le 0) { $TimeoutSeconds = if ($Global:LoginTimeoutMinutes -gt 0) { [int]$Global:LoginTimeoutMinutes * 60 } else { 300 } }
-    Set-HTStatus -Text "Logowanie: $Title - dokończ logowanie w przeglądarce…"
+    Set-HTStatus -Text $(if ($Mode -eq 'Wam') { "Logowanie: $Title - dokończ logowanie w oknie Windows «Zaloguj się»…" } else { "Logowanie: $Title - dokończ logowanie w przeglądarce…" })
     Update-HTUi
-    $watch = Start-HTLoginWatchdog -Title $Title -TimeoutSeconds $TimeoutSeconds
+    $watch = Start-HTLoginWatchdog -Title $Title -TimeoutSeconds $TimeoutSeconds -Mode $Mode
     Write-HTDebug { "Logowanie $($Title): start, limit $TimeoutSeconds s, porty nasłuchu przed logowaniem (program i http.sys): $(@($watch.BasePorts).Count)" }
     $started = Get-Date
     try {
@@ -2624,6 +2667,56 @@ function Invoke-HTInteractiveLogin {
             Update-HTUi
         }
     }
+}
+
+function Set-HTLoginDeviceCode {
+    <#
+        Komunikat logowania kodem («To sign in, use a web browser to open the page https://microsoft.com/devicelogin and
+        enter the code ABC123 to authenticate»): kod do okna logowania i schowka, strona logowania w przeglądarce.
+        Zwraca $true, gdy komunikat zawierał kod.
+    #>
+    param([hashtable]$State, [AllowEmptyString()][string]$Message)
+    $code = [regex]::Match($Message, '(?i)\bcode\s+([A-Z0-9-]{6,})\b').Groups[1].Value
+    if (-not $code) { return $false }
+    $url = [regex]::Match($Message, 'https://[^\s"]+').Value.TrimEnd('.', ',')
+    if (-not $url) { $url = 'https://microsoft.com/devicelogin' }
+    try { [System.Windows.Clipboard]::SetText($code) } catch { Write-Verbose "Schowek: $_" }
+    try { Start-Process $url } catch { Write-Log -Message "Nie otwarto strony logowania ($url): $($_.Exception.Message)" -Type 'Warn' }
+    if ($State) { $State.DeviceUrl = $url; $State.DeviceCode = $code }
+    Set-HTStatus -Text "Logowanie kodem: wpisz $code na stronie $url"
+    Write-Log -Message "Logowanie kodem w przeglądarce: strona $url (kod skopiowany do schowka)." -Type 'Info'
+    return $true
+}
+
+function Invoke-HTDeviceCodeLogin {
+    <#
+        Logowanie kodem w przeglądarce (device code) w wątku w tle: okno programu nie zamarza, kod pokazuje okno logowania
+        (i schowek), a «Anuluj logowanie» albo limit czasu przerywa logowanie od razu. Blok dostaje $a.Parameters i zwraca
+        komunikaty logowania (tekst) oraz wynik; zwraca obiekty inne niż komunikaty z kodem. Bez wątków w tle - $null
+        (wywołujący loguje się w wątku okna).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$ScriptBlock, [hashtable]$Parameters = @{}, [string]$Title = 'Microsoft 365', [int]$TimeoutSeconds = 900)
+    if (-not (Test-HTBackgroundAvailable)) { return $null }
+    $watch = Start-HTLoginWatchdog -Title $Title -TimeoutSeconds $TimeoutSeconds -Mode 'DeviceCode'
+    $results = New-Object System.Collections.Generic.List[object]
+    Set-HTStatus -Text "Logowanie: $Title - kod logowania w przeglądarce…"
+    try {
+        Invoke-HTBackground -Name "Logowanie: $Title" -Arguments @{ Parameters = $Parameters } -ScriptBlock $ScriptBlock -CancelCheck { [bool]$watch.Cancelled }.GetNewClosure() -OnItem {
+            param($item)
+            if ($item -is [string] -and (Set-HTLoginDeviceCode -State $watch -Message $item)) { return }
+            $results.Add($item)
+        }
+    }
+    catch [System.OperationCanceledException] {
+        $why = if ($watch.Reason -eq 'timeout') { 'przekroczono czas logowania' } else { 'anulowano logowanie' }
+        throw [System.OperationCanceledException]::new("Nie połączono z usługą $Title - $why.")
+    }
+    finally {
+        Stop-HTLoginWatchdog -State $watch
+        $w = $script:UI.Window
+        if ($w -and $w.IsVisible) { [void]$w.Activate(); $w.Topmost = $true; $w.Topmost = $false }
+    }
+    return , $results.ToArray()
 }
 #endregion
 
@@ -3242,7 +3335,7 @@ function New-HTTargetPanel {
 
     $t = New-Object System.Data.DataTable $Key
     [void]$t.Columns.Add('Sel', [bool])
-    foreach ($c in 'Key', 'Title', 'Sub', 'Dot', 'Search') { [void]$t.Columns.Add($c, [string]) }
+    foreach ($c in 'Key', 'Title', 'Sub', 'Dot', 'Search', 'Kind', 'State') { [void]$t.Columns.Add($c, [string]) }
     $t.Columns['Sel'].DefaultValue = $false
     $t.Columns['Dot'].DefaultValue = $script:DotColors.unknown
     $t.PrimaryKey = [System.Data.DataColumn[]]@($t.Columns['Key'])
@@ -3336,6 +3429,8 @@ function Set-HTTargetItems {
             $row['Sub'] = [string]$d.Sub
             $row['Dot'] = $(if ($d.Dot) { if ($script:DotColors.ContainsKey([string]$d.Dot)) { $script:DotColors[[string]$d.Dot] } else { [string]$d.Dot } } else { $script:DotColors.unknown })
             $row['Search'] = ("$($d.Title) $($d.Sub) $($d.Search)").ToLowerInvariant()
+            $row['Kind'] = [string]$d.Kind
+            $row['State'] = [string]$d.State
             $row['Sel'] = $checked.ContainsKey($k)
             $t.Rows.Add($row)
         }
@@ -3353,6 +3448,8 @@ function Update-HTTargetItem {
     $Panel.Objects[[string]$d.Key] = $Item
     $row['Title'] = [string]$d.Title
     $row['Sub'] = [string]$d.Sub
+    $row['Kind'] = [string]$d.Kind
+    $row['State'] = [string]$d.State
     $row['Dot'] = $(if ($d.Dot -and $script:DotColors.ContainsKey([string]$d.Dot)) { $script:DotColors[[string]$d.Dot] } elseif ($d.Dot) { [string]$d.Dot } else { $script:DotColors.unknown })
     $row['Search'] = ("$($d.Title) $($d.Sub) $($d.Search)").ToLowerInvariant()
 }
@@ -3384,7 +3481,7 @@ function Update-HTTargetCount {
     if ($Panel.View.Count -gt 0) { $Panel.pEmpty.Visibility = 'Collapsed' }
     else {
         $Panel.pEmpty.Visibility = 'Visible'
-        $Panel.pEmptyText.Text = if ($t.Rows.Count -gt 0) { 'Nic nie pasuje do wyszukiwania' } else { $Panel.EmptyText }
+        $Panel.pEmptyText.Text = if ($t.Rows.Count -eq 0) { $Panel.EmptyText } elseif ($Panel['Filters'] -and @($Panel.Filters.Values | Where-Object { $_ }).Count -and -not $Panel.pSearch.Text.Trim()) { 'Brak obiektów tego rodzaju - zmień wybór nad listą' } else { 'Nic nie pasuje do wyszukiwania' }
     }
 }
 
@@ -3392,9 +3489,60 @@ function Update-HTTargetFilter {
     param([hashtable]$Panel)
     $text = $Panel.pSearch.Text.Trim().ToLowerInvariant()
     $terms = @($text -split '\s+' | Where-Object { $_ })
-    $parts = foreach ($term in $terms) { "Search LIKE '*{0}*'" -f (ConvertTo-HTLikeLiteral $term) }
-    try { $Panel.View.RowFilter = (@($parts) -join ' AND ') } catch { $Panel.View.RowFilter = '' }
+    $parts = @(foreach ($term in $terms) { "Search LIKE '*{0}*'" -f (ConvertTo-HTLikeLiteral $term) })
+    # Przełączniki nad listą (Add-HTPanelFilter), np. tylko konta organizacji, tylko zablokowane
+    if ($Panel['Filters']) { foreach ($f in @($Panel.Filters.Keys)) { if ($Panel.Filters[$f]) { $parts += ("{0} = '{1}'" -f $f, ([string]$Panel.Filters[$f] -replace "'", "''")) } } }
+    try { $Panel.View.RowFilter = ($parts -join ' AND ') } catch { $Panel.View.RowFilter = '' }
     Update-HTTargetCount $Panel
+}
+
+function Add-HTPanelFilter {
+    <#
+        Przełącznik nad listą panelu, np. Wszyscy / Konta organizacji / Goście albo Wszystkie / Aktywne / Zablokowane:
+        -Field - pole opisu obiektu z -Describe panelu (Kind - rodzaj, State - stan), -Options [ordered]@{ Etykieta = wartość }
+        (pusta wartość - wszystkie). Kilka przełączników działa razem i z wyszukiwaniem; wybór jest zapamiętany w ustawieniach
+        (PanelFilters), a zaznaczenie ukrytych obiektów zostaje bez zmian.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Panel, [Parameter(Mandatory)][System.Collections.IDictionary]$Options, [ValidateSet('Kind', 'State')][string]$Field = 'Kind')
+    $labels = @($Options.Keys | ForEach-Object { [string]$_ })
+    $values = @($Options.Values | ForEach-Object { [string]$_ })
+    $storeKey = "$($Panel.Key).$Field"
+    $saved = ''
+    $stored = if ($Global:HTConfig) { $Global:HTConfig.PanelFilters } else { $null }
+    if ($stored) { $saved = [string]$(if ($stored -is [System.Collections.IDictionary]) { $stored[$storeKey] } else { $stored.$storeKey }) }
+    $index = [Math]::Max(0, [array]::IndexOf($values, $saved))
+    if (-not $Panel['Filters']) { $Panel.Filters = [ordered]@{} }
+    $seg = Add-HTSegmented -Parent $null -Items $labels -Selected $index
+    $seg.Margin = '0,0,0,6'
+    $i = 0
+    foreach ($rb in @($seg.Child.Children)) {
+        $rb.Tag = @{ Panel = $Panel; Field = $Field; Value = $values[$i]; StoreKey = $storeKey }
+        $rb.add_Checked({
+                param($s, $e)
+                $p = $s.Tag.Panel
+                $p.Filters[$s.Tag.Field] = [string]$s.Tag.Value
+                Update-HTTargetFilter $p
+                try { Save-HTPanelFilter -Key $s.Tag.StoreKey -Value ([string]$s.Tag.Value) } catch { Write-Verbose "Filtr panelu: $_" }
+            })
+        $i++
+    }
+    $Panel.Filters[$Field] = $values[$index]
+    [void]$Panel.pSource.Children.Add($seg)
+    Update-HTTargetFilter $Panel
+    return $seg
+}
+
+function Save-HTPanelFilter {
+    # Zapamiętanie wyboru przełącznika nad listą panelu (PanelFilters w ustawieniach: «panel.pole» = wartość)
+    param([Parameter(Mandatory)][string]$Key, [AllowEmptyString()][string]$Value)
+    if (-not (Get-Command -Name Set-HTConfigValue -ErrorAction Ignore) -or -not $Global:HTConfig) { return }
+    $map = @{}
+    $stored = $Global:HTConfig.PanelFilters
+    if ($stored -is [System.Collections.IDictionary]) { foreach ($k in $stored.Keys) { $map[[string]$k] = [string]$stored[$k] } }
+    elseif ($stored) { foreach ($prop in $stored.PSObject.Properties) { $map[$prop.Name] = [string]$prop.Value } }
+    if ([string]$map[$Key] -eq $Value) { return }
+    $map[$Key] = $Value
+    Set-HTConfigValue -Name 'PanelFilters' -Value $map
 }
 
 function Set-HTTargetCheck {
@@ -4033,6 +4181,18 @@ function Add-HTSegmented {
     }
     if ($Parent) { [void]$Parent.Children.Add($container) }
     return $container
+}
+
+function Test-HTSummaryView {
+    <#
+        Przełącznik «Widok» modułów szczegółów (Automatycznie / Pola / wiersz = obiekt): czy pokazać zestawienie (obiekt = wiersz).
+        Automatycznie - przy więcej niż jednym obiekcie (lista po lewej) zestawienie, przy jednym - pola.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Module)
+    $index = if ($Module.C -and $Module.C['View']) { [int]$Module.C.View.SelectedIndex } else { 0 }
+    if ($index -eq 1) { return $false }
+    if ($index -eq 2) { return $true }
+    return (@(Get-HTTargets -Module $Module).Count -gt 1)
 }
 
 function Get-HTSegmentIndex($Segmented) {
@@ -7168,7 +7328,9 @@ function Assert-HTWriteAllowed {
     Blok zapytania dostaje jeden parametr (-Arguments) i może korzystać tylko z funkcji modułów (nie z plików GUI).
     Gdy połączenie nie jest dostępne w wątku (np. inna wersja modułu Graph), zapytania wracają do wątku okna.
 #>
-$script:Background = @{ Pool = $null; PoolModules = ''; Disabled = $false; Current = $null; Tasks = (New-Object System.Collections.ArrayList); Timer = $null }
+$script:Background = @{ Pool = $null; PoolModules = ''; Disabled = $false; Current = $null; Tasks = (New-Object System.Collections.ArrayList); Timer = $null; StopAt = $null; Abandoned = (New-Object System.Collections.ArrayList) }
+# Ile sekund po «Przerwij» operacja w tle może jeszcze trwać, zanim zostanie porzucona (np. czeka na logowanie w przeglądarce)
+$script:BackgroundAbandonSeconds = 5
 $script:BackgroundModuleNames = @('Utils', 'Security', 'Mfa', 'ModulesConnection', 'GraphAPIM365Users', 'GraphAPIIntune', 'GraphAPISharePoint',
     'GraphAPISecurity', 'GraphAPITeams', 'SharePointAudit', 'Reports', 'Excel', 'Integrations', 'Automation', 'ColumnFilters')
 
@@ -7322,7 +7484,23 @@ function Stop-HTBackground {
     $ps = $script:Background.Current
     if (-not $ps) { return }
     Write-Log -Message 'Przerywanie operacji w tle…' -Type 'Info'
+    if (-not $script:Background.StopAt) { $script:Background.StopAt = [datetime]::Now }
     try { [void]$ps.BeginStop($null, $null) } catch { Write-Verbose $_ }
+}
+
+function Skip-HTBackgroundOperation {
+    <#
+        Operacja w tle nie zatrzymała się po «Przerwij» (polecenie czeka w kodzie .NET, którego nie da się przerwać - np. na
+        logowanie w przeglądarce, gdy token Microsoft 365 wygasł albo logowanie się nie powiodło). Wątek zostaje porzucony
+        (zakończy się sam albo z programem), a kolejne operacje dostają nową pulę wątków - okno nie czeka w nieskończoność.
+    #>
+    param([Parameter(Mandatory)]$PowerShell, [string]$Name = 'Operacja')
+    $bg = $script:Background
+    [void]$bg.Abandoned.Add($PowerShell)
+    if ($bg.Pool) { [void]$bg.Abandoned.Add($bg.Pool) }
+    $bg.Pool = $null
+    $bg.PoolModules = ''
+    Write-Log -Message "$($Name): operacja w tle nie zatrzymała się po «Przerwij» - porzucona; kolejne operacje użyją nowego wątku. Jeśli czekała na logowanie (np. wygasła sesja Microsoft 365), połącz się ponownie." -Type 'Warn'
 }
 
 function Invoke-HTBackground {
@@ -7331,7 +7509,7 @@ function Invoke-HTBackground {
         każdy zwrócony obiekt od razu (np. dopisanie wierszy); bez -OnItem - zwraca wszystkie obiekty. Write-Progress w bloku
         aktualizuje pasek stanu. Przerwanie: OperationCanceledException; błąd bloku - wyjątek z jego komunikatem.
     #>
-    param([Parameter(Mandatory)][scriptblock]$ScriptBlock, [hashtable]$Arguments = @{}, [scriptblock]$OnItem, [string]$Name = 'Operacja')
+    param([Parameter(Mandatory)][scriptblock]$ScriptBlock, [hashtable]$Arguments = @{}, [scriptblock]$OnItem, [string]$Name = 'Operacja', [scriptblock]$CancelCheck)
     try { $pool = Get-HTBackgroundPool }
     catch {
         # Moduły nie wczytały się w wątku w tle - zapytania wracają do wątku okna
@@ -7348,7 +7526,10 @@ function Invoke-HTBackground {
     $handle = $ps.BeginInvoke($inputData, $output)
     $bg = $script:Background
     $previous = $bg.Current
+    $previousStop = $bg.StopAt
     $bg.Current = $ps
+    $bg.StopAt = $null
+    $abandoned = $false
     Set-HTCancelVisible $true
     $results = New-Object System.Collections.Generic.List[object]
     $read = 0
@@ -7374,6 +7555,14 @@ function Invoke-HTBackground {
             . $drain
             Update-HTUi
             Start-Sleep -Milliseconds 40
+            # Przerwanie spoza programu (np. «Anuluj logowanie» w oknie logowania)
+            if ($CancelCheck -and -not $bg.StopAt -and $bg.Current -eq $ps -and (& $CancelCheck)) { Stop-HTBackground }
+            # «Przerwij» bez skutku (polecenie nie reaguje na zatrzymanie) - porzucenie zamiast czekania bez końca
+            if ($bg.StopAt -and $bg.Current -eq $ps -and -not $handle.IsCompleted -and ([datetime]::Now - $bg.StopAt).TotalSeconds -ge $script:BackgroundAbandonSeconds) {
+                $abandoned = $true
+                Skip-HTBackgroundOperation -PowerShell $ps -Name $Name
+                throw (New-Object System.OperationCanceledException("Przerwano: $Name"))
+            }
         }
         . $drain
         try { [void]$ps.EndInvoke($handle) }
@@ -7390,8 +7579,10 @@ function Invoke-HTBackground {
     }
     finally {
         $bg.Current = $previous
+        $bg.StopAt = $previousStop
         if (-not $previous -and -not [int]$script:UI.StoppableDepth) { Set-HTCancelVisible $false }
-        $ps.Dispose()
+        # Porzuconej operacji nie zwalniamy - Dispose czekałby na jej zatrzymanie
+        if (-not $abandoned) { $ps.Dispose() }
     }
     if (-not $OnItem) { return $results.ToArray() }
 }
@@ -7402,6 +7593,11 @@ function Close-HTBackground {
     if ($bg.Timer) { $bg.Timer.Stop() }
     foreach ($task in @($bg.Tasks)) { try { $task.PS.Stop(); $task.PS.Dispose(); $task.Runspace.Dispose() } catch { Write-Verbose $_ } }
     $bg.Tasks.Clear()
+    # Porzucone operacje (nie zatrzymały się po «Przerwij») - tylko prośba o zatrzymanie, bez czekania
+    foreach ($item in @($bg.Abandoned)) {
+        try { if ($item -is [System.Management.Automation.PowerShell]) { [void]$item.BeginStop($null, $null) } else { [void]$item.BeginClose($null, $null) } } catch { Write-Verbose $_ }
+    }
+    $bg.Abandoned.Clear()
     if ($bg.Pool) { try { $bg.Pool.Dispose() } catch { Write-Verbose $_ } }
     $bg.Pool = $null
     $bg.PoolModules = ''

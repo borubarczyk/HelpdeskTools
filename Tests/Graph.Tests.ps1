@@ -666,3 +666,197 @@ Describe "Raporty użycia Microsoft 365" {
         $rows[0].Wysłane | Should -Be 7
     }
 }
+
+Describe "Logi logowań całej organizacji" {
+    BeforeAll {
+        $script:SignIn = {
+            param([string]$Upn, [int]$Code = 0, [string]$Country = 'PL', [string]$App = 'Office 365', [string]$Time = '2026-12-29T10:00:00Z', [string]$Kind = 'Interactive')
+            $o = [PSCustomObject]@{
+                createdDateTime = $Time; userPrincipalName = $Upn; userDisplayName = ($Upn -split '@')[0]; appDisplayName = $App; resourceDisplayName = 'Microsoft Graph'
+                ipAddress = "10.0.0.$Code"; location = [PSCustomObject]@{ city = 'Warszawa'; countryOrRegion = $Country }
+                status = [PSCustomObject]@{ errorCode = $Code; failureReason = $(if ($Code) { 'Invalid username or password.' } else { '' }) }
+                authenticationRequirement = 'singleFactorAuthentication'; conditionalAccessStatus = 'notApplied'; clientAppUsed = 'Browser'
+                deviceDetail = [PSCustomObject]@{ operatingSystem = 'Windows'; browser = 'Edge'; displayName = '' }; riskLevelDuringSignIn = 'none'
+            }
+            $o | Add-Member -NotePropertyName __kind -NotePropertyValue $Kind
+            $o
+        }
+    }
+
+    It "filtr: okres w UTC, wynik, początek UPN albo pełny UPN, aplikacja, nieinteraktywne; apostrof w nazwie" {
+        $now = [datetime]::new(2026, 12, 30, 12, 0, 0, [DateTimeKind]::Utc)
+        $f = Get-HTM365SignInLogFilter -Days 7 -Result Failure -User 'jan' -App "O'Brien App" -Kind NonInteractive -Now $now
+        $f | Should -Match '^createdDateTime ge 2026-12-23T12:00:00Z'
+        $f | Should -Match 'status/errorCode ne 0'
+        $f | Should -Match "startswith\(userPrincipalName,'jan'\)"
+        $f | Should -Match "startswith\(appDisplayName,'O''Brien App'\)"
+        $f | Should -Match "signInEventTypes/any\(t: t eq 'nonInteractiveUser'\)"
+        $g = Get-HTM365SignInLogFilter -Days 1 -Result Success -User 'jan@firma.pl' -Now $now
+        $g | Should -Match "userPrincipalName eq 'jan@firma.pl'"
+        $g | Should -Match 'status/errorCode eq 0'
+        $g | Should -Not -Match 'signInEventTypes'
+    }
+
+    It "interaktywne (v1.0) i nieinteraktywne (beta) ze stronicowaniem, od najnowszych, z rodzajem" {
+        Mock -ModuleName GraphAPIM365Users Invoke-HTMgGraphRequest {
+            $uri = [string]$Params.Uri
+            if ($uri -eq 'next-page') { return [PSCustomObject]@{ value = @(& $script:SignIn 'b@firma.pl' 0 'PL' 'Teams' '2026-12-29T08:00:00Z') } }
+            if ($uri -like 'https://graph.microsoft.com/beta/*') { return [PSCustomObject]@{ value = @(& $script:SignIn 'c@firma.pl' 0 'PL' 'Outlook' '2026-12-29T11:00:00Z') } }
+            return [PSCustomObject]@{ value = @((& $script:SignIn 'a@firma.pl' 50126 'PL' 'Office 365' '2026-12-29T09:00:00Z')); '@odata.nextLink' = 'next-page' }
+        }
+        Mock -ModuleName GraphAPIM365Users Write-Progress { }
+        $rows = @(Get-HTM365SignInLog -Days 1 -Kind All)
+        $rows.Count | Should -Be 3
+        $rows[0].userPrincipalName | Should -Be 'c@firma.pl'
+        $rows[0].__kind | Should -Be 'NonInteractive'
+        $rows[2].userPrincipalName | Should -Be 'b@firma.pl'
+        Should -Invoke -ModuleName GraphAPIM365Users Invoke-HTMgGraphRequest -Times 1 -Exactly -ParameterFilter { $Params.Uri -like 'https://graph.microsoft.com/v1.0/auditLogs/signIns?*' }
+        Should -Invoke -ModuleName GraphAPIM365Users Invoke-HTMgGraphRequest -Times 1 -Exactly -ParameterFilter { $Params.Uri -like 'https://graph.microsoft.com/beta/auditLogs/signIns?*nonInteractiveUser*' }
+    }
+
+    It "limit wpisów: bez kolejnych stron po osiągnięciu limitu" {
+        Mock -ModuleName GraphAPIM365Users Invoke-HTMgGraphRequest { [PSCustomObject]@{ value = @(& $script:SignIn 'a@firma.pl'; & $script:SignIn 'b@firma.pl'); '@odata.nextLink' = 'next-page' } }
+        Mock -ModuleName GraphAPIM365Users Write-Progress { }
+        Mock -ModuleName GraphAPIM365Users Write-Log { }
+        @(Get-HTM365SignInLog -Days 30 -Max 2).Count | Should -Be 2
+        Should -Invoke -ModuleName GraphAPIM365Users Invoke-HTMgGraphRequest -Times 1 -Exactly
+        Should -Invoke -ModuleName GraphAPIM365Users Write-Log -Times 1 -ParameterFilter { $Message -like '*limit 2*' }
+    }
+
+    It "tenant bez Entra ID P1: zrozumiały komunikat" {
+        Mock -ModuleName GraphAPIM365Users Invoke-HTMgGraphRequest { throw 'Authentication_RequestFromNonPremiumTenantOrB2CTenant: Neither tenant is B2C or tenant doesn''t have premium license' }
+        { Get-HTM365SignInLog -Days 1 } | Should -Throw '*Entra ID P1 lub P2*'
+    }
+
+    It "widoki: konta (dużo nieudanych, kilka krajów), wpisy, aplikacje, kraje, błędy" {
+        $items = @(
+            1..12 | ForEach-Object { & $script:SignIn 'atak@firma.pl' 50126 'RU' 'Office 365' ("2026-12-29T0{0}:00:00Z" -f ($_ % 9)) }
+            & $script:SignIn 'atak@firma.pl' 0 'PL'
+            & $script:SignIn 'jan@firma.pl' 0 'PL' 'Teams' '2026-12-28T10:00:00Z'
+            & $script:SignIn 'jan@firma.pl' 0 'DE' 'Outlook' '2026-12-29T10:00:00Z' 'NonInteractive'
+        )
+        $accounts = @(ConvertTo-HTSignInLogView -SignIns $items -View Accounts)
+        $accounts.Count | Should -Be 2
+        $accounts[0].Konto | Should -Be 'atak@firma.pl'
+        $accounts[0].Nieudane | Should -Be 12
+        $accounts[0].Udane | Should -Be 1
+        $accounts[0].__flag | Should -Be 'crit'
+        $accounts[0].Uwagi | Should -Match 'dużo nieudanych'
+        $accounts[0].'Najczęstszy błąd' | Should -Match '^50126 \(12×\)'
+        $jan = $accounts | Where-Object { $_.Konto -eq 'jan@firma.pl' }
+        $jan.Kraje | Should -Be 'DE, PL'
+        $jan.__flag | Should -Be 'warn'
+        $jan.'Ostatnie udane' | Should -BeOfType [datetime]
+        $entries = @(ConvertTo-HTSignInLogView -SignIns $items -View Entries)
+        $entries.Count | Should -Be 15
+        @($entries | Where-Object { $_.Rodzaj -eq 'Nieinteraktywne' }).Count | Should -Be 1
+        $entries[0].PSObject.Properties.Name[0..5] -join ',' | Should -Be 'Czas,Użytkownik,Nazwa,Aplikacja,Zasób,Rodzaj'
+        @(ConvertTo-HTSignInLogView -SignIns $items -View Errors)[0].Liczba | Should -Be 12
+        $countries = @(ConvertTo-HTSignInLogView -SignIns $items -View Countries)
+        ($countries | Where-Object { $_.Kraj -eq 'RU' }).__flag | Should -Be 'crit'
+        @(ConvertTo-HTSignInLogView -SignIns $items -View Apps)[0].Aplikacja | Should -Be 'Office 365'
+        @(ConvertTo-HTSignInLogView -SignIns @() -View Accounts).Count | Should -Be 0
+    }
+}
+
+Describe "Zestawienie kont (wiersz = konto)" {
+    It "jedno konto w wierszu z licencjami, metodami MFA (bez hasła), liczbą grup i pełnymi szczegółami" {
+        $detail = [ordered]@{
+            'Nazwa wyświetlana' = 'Jan Kowalski'; 'UPN' = 'jan@firma.pl'; 'E-mail' = 'jan@firma.pl'; 'Konto włączone' = $true; 'Typ' = 'Member'; 'Stanowisko' = 'Księgowy'; 'Dział' = 'Finanse'; 'Przełożony' = ''
+            'Kontakt'           = [ordered]@{ 'Firma' = 'Firma'; 'Telefon komórkowy' = '+48 600'; 'Lokalizacja użycia' = 'PL' }
+            'Konto'             = [ordered]@{ 'Utworzono' = '2024-01-01'; 'Ostatnie logowanie' = '2026-12-29'; 'Ostatnia zmiana hasła' = '2026-10-01'; 'Synchronizacja z AD' = $false }
+            'Licencje (1)'      = [ordered]@{ 'Licencje' = @('O365_BUSINESS_PREMIUM') }
+            'Metody MFA (2)'    = [ordered]@{ 'Metody' = @('Hasło: ', 'Microsoft Authenticator: iPhone') }
+            'Grupy (3)'         = [ordered]@{ 'Członkostwo' = @('A', 'B', 'C') }
+        }
+        $row = ConvertTo-HTM365UserSummaryRow -Detail $detail
+        $row.Konto | Should -Be 'Jan Kowalski'
+        $row.'Metody MFA' | Should -Be 'Microsoft Authenticator'
+        $row.Grupy | Should -Be 3
+        $row.Licencje | Should -Not -BeNullOrEmpty
+        $row.__flag | Should -Be ''
+        $row.__detail | Should -Be $detail
+        $detail['Metody MFA (2)'] = [ordered]@{ 'Metody' = @('Hasło: ') }
+        (ConvertTo-HTM365UserSummaryRow -Detail $detail).__flag | Should -Be 'warn'
+        $detail['Konto włączone'] = $false
+        (ConvertTo-HTM365UserSummaryRow -Detail $detail).__flag | Should -Be 'muted'
+    }
+}
+
+Describe "Logowanie do Microsoft Graph: sposób logowania i nieudane logowanie" {
+    BeforeAll {
+        Import-HTTestModule -Name "Config", "GraphAPISharePoint"
+        New-HTTestStub -Name "Show-HTConfirm" -Parameters "Title", "ConfirmText", "Message"
+        New-HTTestStub -Name "Show-HTWarning" -Parameters "Title", "Text"
+    }
+    AfterEach {
+        Remove-Item -LiteralPath Function:\global:Connect-MgGraph -ErrorAction SilentlyContinue
+        $Global:LoginMethod = $null
+    }
+    AfterAll { Remove-Item -LiteralPath Function:\global:Show-HTConfirm, Function:\global:Show-HTWarning -ErrorAction SilentlyContinue }
+
+    It "sposób logowania: okno Windows, kod (Graph 2.34+ bez własnej aplikacji), przeglądarka z własną aplikacją albo starszym modułem" {
+        Get-HTGraphLoginMode -Method 'Wam' -ClientId '' -GraphVersion '2.41.0' -Windows $true | Should -Be 'Wam'
+        Get-HTGraphLoginMode -Method 'Browser' -ClientId '' -GraphVersion '2.41.0' -Windows $true | Should -Be 'DeviceCode'
+        Get-HTGraphLoginMode -Method 'Browser' -ClientId '11111111-2222-3333-4444-555555555555' -GraphVersion '2.41.0' -Windows $true | Should -Be 'Browser'
+        Get-HTGraphLoginMode -Method 'Browser' -ClientId '' -GraphVersion '2.25.0' -Windows $true | Should -Be 'Browser'
+        Get-HTGraphLoginMode -Method 'Wam' -ClientId '' -GraphVersion '2.41.0' -Windows $false | Should -Be 'Browser'
+    }
+
+    It "parametry: kod w przeglądarce, własna aplikacja, podpowiedź konta tylko gdy moduł ją obsługuje" {
+        New-HTTestStub -Name 'Connect-MgGraph' -Parameters 'Scopes', 'TenantId', 'ClientId', 'ContextScope', 'LoginHint' -Switches 'NoWelcome', 'UseDeviceCode'
+        $p = Get-HTGraphConnectParams -Scopes 'User.Read.All' -ClientId 'abc' -LoginHint 'admin@firma.pl'
+        $p.ClientId | Should -Be 'abc'
+        $p.LoginHint | Should -Be 'admin@firma.pl'
+        $p.ContainsKey('UseDeviceCode') | Should -BeFalse
+        $d = Get-HTGraphConnectParams -Scopes 'User.Read.All' -DeviceCode -LoginHint 'admin@firma.pl'
+        $d.UseDeviceCode | Should -BeTrue
+        $d.ContainsKey('LoginHint') | Should -BeFalse
+        New-HTTestStub -Name 'Connect-MgGraph' -Parameters 'Scopes', 'TenantId', 'ContextScope' -Switches 'NoWelcome'
+        (Get-HTGraphConnectParams -Scopes 'User.Read.All' -LoginHint 'admin@firma.pl').ContainsKey('LoginHint') | Should -BeFalse
+    }
+
+    It "błąd logowania (anulowane, brak zgody) odróżniony od błędu odpowiedzi Graph" {
+        Test-HTGraphAuthFailure ([System.Exception]::new('InteractiveBrowserCredential authentication failed: User canceled authentication.')) | Should -BeTrue
+        Test-HTGraphAuthFailure ([System.InvalidOperationException]::new('Błąd', [System.Exception]::new('AADSTS65001: The user or administrator has not consented'))) | Should -BeTrue
+        Test-HTGraphAuthFailure ([System.Exception]::new('Response status code does not indicate success: Forbidden (Forbidden).')) | Should -BeFalse
+    }
+
+    It "Exchange: okno Windows (WAM) z ustawienia - bez -DisableWAM" {
+        New-HTTestStub -Name "Connect-ExchangeOnline" -Parameters "ShowBanner", "ShowProgress", "DisableWAM"
+        $Global:LoginMethod = 'Wam'
+        (Get-HTExchangeConnectParams).ContainsKey('DisableWAM') | Should -BeFalse
+        $Global:LoginMethod = 'Browser'
+        (Get-HTExchangeConnectParams).DisableWAM | Should -BeTrue
+        Remove-Item -LiteralPath Function:\global:Connect-ExchangeOnline -ErrorAction SilentlyContinue
+    }
+
+    It "dodatkowe uprawnienia: nieudane logowanie nie zapisuje ich w ustawieniach (i usuwa zapisane wcześniej), propozycja połączenia bez nich" {
+        $Global:GraphScopes = @('User.ReadWrite.All', 'Policy.Read.All')
+        $Global:ConnectedToGraphAPI = $true
+        Mock -ModuleName ModulesConnection Get-MgContext { [PSCustomObject]@{ AuthType = 'Delegated'; Scopes = @('User.ReadWrite.All'); TenantId = 'tenant-1'; Account = 'admin@firma.pl' } }
+        Mock -ModuleName ModulesConnection Show-HTConfirm { $true }
+        Mock -ModuleName ModulesConnection Set-HTConfigValue { }
+        Mock -ModuleName ModulesConnection Write-Log { }
+        Mock -ModuleName ModulesConnection Connect-Module { param($Name, $TenantId, $ExtraScopes) if (@($ExtraScopes).Count) { $Global:ConnectedToGraphAPI = $false; return $false }; return $true }
+        Assert-HTGraphScopes -Scopes 'Policy.Read.All' -Feature 'Dostęp warunkowy' | Should -BeFalse
+        $Global:GraphScopes | Should -Not -Contain 'Policy.Read.All'
+        Should -Invoke -ModuleName ModulesConnection Set-HTConfigValue -Times 1 -Exactly -ParameterFilter { $Name -eq 'GraphScopes' -and @($Value) -notcontains 'Policy.Read.All' }
+        Should -Invoke -ModuleName ModulesConnection Connect-Module -Times 1 -Exactly -ParameterFilter { $TenantId -eq 'tenant-1' -and $null -eq $ExtraScopes }
+        Should -Invoke -ModuleName ModulesConnection Show-HTConfirm -Times 2 -Exactly
+    }
+
+    It "dodatkowe uprawnienia: po udanym logowaniu zapisane w ustawieniach" {
+        $Global:GraphScopes = @('User.ReadWrite.All')
+        $Global:ConnectedToGraphAPI = $true
+        $script:granted = @('User.ReadWrite.All')
+        Mock -ModuleName ModulesConnection Get-MgContext { [PSCustomObject]@{ AuthType = 'Delegated'; Scopes = $script:granted; TenantId = 'tenant-1'; Account = 'admin@firma.pl' } }
+        Mock -ModuleName GraphAPISharePoint Get-MgContext { [PSCustomObject]@{ AuthType = 'Delegated'; Scopes = $script:granted; TenantId = 'tenant-1'; Account = 'admin@firma.pl' } }
+        Mock -ModuleName ModulesConnection Show-HTConfirm { $true }
+        Mock -ModuleName ModulesConnection Set-HTConfigValue { }
+        Mock -ModuleName ModulesConnection Connect-Module { $script:granted = @('User.ReadWrite.All', 'Policy.Read.All'); $true }
+        Assert-HTGraphScopes -Scopes 'Policy.Read.All' -Feature 'Dostęp warunkowy' | Should -BeTrue
+        $Global:GraphScopes | Should -Contain 'Policy.Read.All'
+        Should -Invoke -ModuleName ModulesConnection Set-HTConfigValue -Times 1 -Exactly -ParameterFilter { $Name -eq 'GraphScopes' -and @($Value) -contains 'Policy.Read.All' }
+    }
+}

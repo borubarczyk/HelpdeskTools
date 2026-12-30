@@ -273,6 +273,43 @@ $palette = @(Get-HTPaletteItems -Query 'licencje')
 if ($palette.Count -eq 0) { $failures.Add('Paleta poleceń: brak wyników dla «licencje».') }
 if (@(Get-HTPaletteItems -Query '').Count -eq 0) { $failures.Add('Paleta poleceń: brak poleceń bez zapytania.') }
 
+# Okienko «Trwa logowanie» (osobny wątek przy logowaniu): XAML z kontrolkami trybów przeglądarka / okno Windows / kod
+try {
+    $watchdogCode = & (Get-Module UIComponents) { $script:LoginWatchdogScript.ToString() }
+    $watchdogXaml = [regex]::Match($watchdogCode, '(?s)\$xaml = @"\r?\n(.*?)\r?\n"@').Groups[1].Value
+    $watchdogWindow = [System.Windows.Markup.XamlReader]::Parse($watchdogXaml)
+    foreach ($n in 'title', 'sub', 'info', 'codeBox', 'code', 'open', 'copy', 'kill', 'cancel', 'bar', 'time') { if (-not $watchdogWindow.FindName($n)) { $failures.Add("Okienko logowania: brak kontrolki «$n».") } }
+    $watchdogWindow.Close()
+}
+catch { $failures.Add("Okienko logowania (XAML): $($_.Exception.Message)") }
+
+# Lista użytkowników Microsoft 365: przełączniki nad listą (rodzaj konta i stan) działają razem
+try {
+    $usersPanel = Get-HTPanel 'm365users'
+    $sample = @(
+        [PSCustomObject]@{ Id = 'u1'; DisplayName = 'Anna'; UserPrincipalName = 'anna@firma.pl'; AccountEnabled = $true; UserType = 'Member'; Licenses = 'E3'; Department = ''; Mail = ''; JobTitle = '' }
+        [PSCustomObject]@{ Id = 'u2'; DisplayName = 'Bartek'; UserPrincipalName = 'bartek@firma.pl'; AccountEnabled = $false; UserType = 'Member'; Licenses = ''; Department = ''; Mail = ''; JobTitle = '' }
+        [PSCustomObject]@{ Id = 'u3'; DisplayName = 'Gość'; UserPrincipalName = 'gosc_x#EXT#@firma.pl'; AccountEnabled = $true; UserType = 'Guest'; Licenses = ''; Department = ''; Mail = ''; JobTitle = '' }
+    )
+    Set-HTTargetItems -Panel $usersPanel -Items $sample
+    $usersPanel.Filters['Kind'] = 'Member'; $usersPanel.Filters['State'] = ''; Update-HTTargetFilter $usersPanel
+    if ($usersPanel.View.Count -ne 2) { $failures.Add("Filtr «Konta organizacji»: widocznych $($usersPanel.View.Count) zamiast 2.") }
+    $usersPanel.Filters['State'] = 'Disabled'; Update-HTTargetFilter $usersPanel
+    if ($usersPanel.View.Count -ne 1) { $failures.Add("Filtr «Konta organizacji» + «Zablokowane»: widocznych $($usersPanel.View.Count) zamiast 1.") }
+    $usersPanel.Filters['Kind'] = 'Guest'; $usersPanel.Filters['State'] = ''; Update-HTTargetFilter $usersPanel
+    if ($usersPanel.View.Count -ne 1) { $failures.Add("Filtr «Goście»: widocznych $($usersPanel.View.Count) zamiast 1.") }
+    $usersPanel.Filters['Kind'] = ''; Update-HTTargetFilter $usersPanel
+    Set-HTTargetItems -Panel $usersPanel -Items @()
+    # Kod logowania w przeglądarce: kod i strona z komunikatu modułu Graph (bez otwierania przeglądarki)
+    $loginState = [hashtable]::Synchronized(@{ DeviceCode = ''; DeviceUrl = '' })
+    # Atrapa Start-Process (funkcja globalna przesłania polecenie także w modułach) - bez otwierania przeglądarki w teście
+    function global:Start-Process { param([Parameter(ValueFromRemainingArguments)]$Rest) }
+    try { [void](Set-HTLoginDeviceCode -State $loginState -Message 'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code ABCD12345 to authenticate.') }
+    finally { Remove-Item -LiteralPath Function:\global:Start-Process -ErrorAction SilentlyContinue }
+    if ($loginState.DeviceCode -ne 'ABCD12345' -or $loginState.DeviceUrl -ne 'https://microsoft.com/devicelogin') { $failures.Add("Kod logowania: «$($loginState.DeviceCode)» / «$($loginState.DeviceUrl)».") }
+}
+catch { $failures.Add("Filtry listy / kod logowania: $($_.Exception.Message)") }
+
 # Interfejs po angielsku: wszystkie moduły, nawigacja i okno główne z tłumaczeniem (Lang/en.json), bez błędów
 try {
     if ((Initialize-HTLocalization -Language 'en') -ne 'en') { $failures.Add('Język angielski: nie wczytano słownika Lang/en.json.') }

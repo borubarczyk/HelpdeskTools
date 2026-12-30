@@ -507,12 +507,67 @@ function Get-HTGraphTenantName {
 
 #endregion
 
+# Błąd logowania (tokenu), a nie odpowiedzi Microsoft Graph: anulowane logowanie w przeglądarce, odmowa zgody na uprawnienia
+# (Entra ID zwraca wtedy access_denied, który MSAL zgłasza jako «User canceled authentication»), brak konta, błąd MSAL
+function Test-HTGraphAuthFailure {
+    param($ErrorRecord)
+    $e = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } else { $ErrorRecord }
+    while ($e) {
+        if ($e.GetType().FullName -match 'AuthenticationFailedException|CredentialUnavailableException|\.Msal\w*Exception$') { return $true }
+        if ("$($e.Message)" -match 'InteractiveBrowserCredential|DeviceCodeCredential|authentication failed|User canceled authentication|AADSTS\d+') { return $true }
+        $e = $e.InnerException
+    }
+    return $false
+}
+
+<#
+    Logowanie do Microsoft Graph nie powiodło się, a Connect-MgGraph zdążył podmienić kontekst (np. ponowne logowanie
+    z dodatkowymi uprawnieniami): bez ważnego tokenu każde zapytanie otwierałoby logowanie w przeglądarce - także w wątku
+    w tle, bez okna «Trwa logowanie» i bez możliwości przerwania. Połączenie jest zamykane, pasek pokazuje «niepołączono».
+#>
+function Reset-HTGraphConnection {
+    param([switch]$WasConnected)
+    try { if ((Get-Command -Name Get-MgContext -ErrorAction Ignore) -and (Get-MgContext)) { Disconnect-HTGraph } }
+    catch { Write-Verbose "Rozłączanie Microsoft Graph: $_" }
+    $Global:ConnectedToGraphAPI = $false
+    if (Get-Command -Name Update-ConnectionButtonText -ErrorAction Ignore) { Update-ConnectionButtonText -Service 'Graph' }
+    if ($WasConnected) { Write-Log "Połączenie z Microsoft Graph zamknięte - logowanie nie powiodło się, a poprzednie połączenie zostało już zastąpione. Połącz ponownie." "Warn" }
+}
+
+<#
+    Po nieudanym logowaniu: program prosi także o uprawnienia spoza podstawowego zestawu (dopisane przez funkcje, np. dostęp
+    warunkowy). Konto bez prawa do zgody na nie (zgoda administratora) nie zaloguje się wtedy wcale - propozycja usunięcia ich
+    z ustawień i logowania z podstawowymi uprawnieniami. Zwraca $true, gdy ustawienia zmieniono (można połączyć ponownie).
+#>
+function Request-HTBasicGraphScopes {
+    $defaults = @(Get-HTDefaultGraphScopes)
+    $extra = @(@($Global:GraphScopes) | Where-Object { $_ -and $defaults -notcontains $_ })
+    if ($extra.Count -eq 0) { return $false }
+    $ok = Show-HTConfirm -Title 'Logowanie do Microsoft 365' -ConfirmText 'Połącz z podstawowymi' -Message "Logowanie nie powiodło się. Program prosi też o uprawnienia dopisane wcześniej przez funkcje programu: $($extra -join ', ').`n`nJeśli to konto nie może wyrazić na nie zgody (wymagają zgody administratora), logowanie kończy się błędem albo «anulowano». Usunąć je z ustawień i połączyć z podstawowymi uprawnieniami? Funkcja, która ich potrzebuje, poprosi o nie ponownie."
+    if (-not $ok) { return $false }
+    Remove-HTGraphScopesFromConfig -Scopes $extra
+    return $true
+}
+
+# Usunięcie uprawnień Graph z ustawień (poza podstawowymi) - np. po nieudanym logowaniu z nimi
+function Remove-HTGraphScopesFromConfig {
+    param([string[]]$Scopes)
+    $defaults = @(Get-HTDefaultGraphScopes)
+    $keep = @(@($Global:GraphScopes) | Where-Object { $_ -and ($Scopes -notcontains $_ -or $defaults -contains $_) })
+    if ($keep.Count -eq @($Global:GraphScopes).Count) { return }
+    $Global:GraphScopes = $keep
+    try { Set-HTConfigValue -Name "GraphScopes" -Value $keep } catch { Write-Log "Nie zapisano uprawnień Graph w konfiguracji: $($_.Exception.Message)" "Warn" }
+}
+
 # Logowanie interaktywne w przeglądarce z oknem «Trwa logowanie» (Anuluj, limit czasu) - zob. Invoke-HTInteractiveLogin.
 # Bez interfejsu (np. testy) blok jest wykonywany bezpośrednio.
 function Invoke-HTLogin {
-    param ([Parameter(Mandatory)][scriptblock]$ScriptBlock, [string]$Title = "Microsoft 365")
-    if (Get-Command -Name Invoke-HTInteractiveLogin -ErrorAction SilentlyContinue) {
-        Invoke-HTInteractiveLogin -ScriptBlock $ScriptBlock -Title $Title
+    # -Mode: Browser (karta przeglądarki) albo Wam (okno logowania Windows) - treść okna «Trwa logowanie»
+    param ([Parameter(Mandatory)][scriptblock]$ScriptBlock, [string]$Title = "Microsoft 365", [ValidateSet('Browser', 'Wam')][string]$Mode = 'Browser')
+    $command = Get-Command -Name Invoke-HTInteractiveLogin -ErrorAction SilentlyContinue
+    if ($command) {
+        if ($command.Parameters.ContainsKey('Mode')) { Invoke-HTInteractiveLogin -ScriptBlock $ScriptBlock -Title $Title -Mode $Mode }
+        else { Invoke-HTInteractiveLogin -ScriptBlock $ScriptBlock -Title $Title }
     }
     else {
         & $ScriptBlock
@@ -527,12 +582,48 @@ function Invoke-HTLogin {
     zgłasza je przez polecenie Connect-MgGraph z chwili logowania, więc -WarningAction przy rozłączaniu go nie wycisza.
 #>
 function Get-HTGraphConnectParams {
-    param([string[]]$Scopes = @(), [string]$TenantId = '')
+    # -ClientId: własna aplikacja Entra ID; -DeviceCode: logowanie kodem w przeglądarce; -LoginHint: konto podpowiadane przy logowaniu
+    param([string[]]$Scopes = @(), [string]$TenantId = '', [string]$ClientId = '', [switch]$DeviceCode, [string]$LoginHint = '')
     $params = @{ Scopes = @($Scopes); NoWelcome = $true; ErrorAction = 'Stop' }
     if ($TenantId) { $params.TenantId = $TenantId }
+    if ($ClientId) { $params.ClientId = $ClientId }
+    if ($DeviceCode) { $params.UseDeviceCode = $true }
     $command = Get-Command -Name Connect-MgGraph -ErrorAction SilentlyContinue
     if (-not $command -or $command.Parameters.ContainsKey('ContextScope')) { $params.ContextScope = 'Process' }
+    # Podpowiedź konta (moduł Graph 2.3x+): ponowne logowanie z nowymi uprawnieniami bez wyboru konta
+    if ($LoginHint -and -not $DeviceCode -and $command -and $command.Parameters.ContainsKey('LoginHint')) { $params.LoginHint = $LoginHint }
     return $params
+}
+
+<#
+    Sposób logowania do Microsoft Graph (Ustawienia > «Logowanie»): Wam - okno logowania Windows, Browser - karta przeglądarki,
+    DeviceCode - kod w przeglądarce. Moduł Graph od wersji 2.34 z aplikacją domyślną (Microsoft Graph Command Line Tools) loguje
+    na Windows wyłącznie oknem WAM - Set-MgGraphOption -DisableLoginByWAM działa tylko z własną aplikacją (-ClientId). Wybór
+    «Przeglądarka» oznacza więc: własna aplikacja (GraphClientId) - karta przeglądarki; bez niej - kod w przeglądarce (program
+    otwiera stronę i kopiuje kod); starszy moduł albo system inny niż Windows - karta przeglądarki z aplikacją domyślną.
+#>
+function Get-HTGraphLoginMode {
+    param([string]$Method = $Global:LoginMethod, [string]$ClientId = $Global:GraphClientId, [version]$GraphVersion = $null, [Nullable[bool]]$Windows = $null)
+    $onWindows = if ($null -ne $Windows) { [bool]$Windows } else { [bool]$IsWindows }
+    if (-not $onWindows) { return 'Browser' }
+    if ($Method -eq 'Wam') { return 'Wam' }
+    if ($ClientId) { return 'Browser' }
+    if (-not $GraphVersion) {
+        $module = @(Get-Module -Name Microsoft.Graph.Authentication | Sort-Object Version -Descending)[0]
+        if ($module) { $GraphVersion = $module.Version }
+    }
+    if ($GraphVersion -and $GraphVersion -lt [version]'2.34.0') { return 'Browser' }
+    return 'DeviceCode'
+}
+
+# Opis sposobu logowania do okna ustawień i dziennika
+function Get-HTGraphLoginModeText {
+    param([string]$Mode = (Get-HTGraphLoginMode))
+    switch ($Mode) {
+        'Wam' { return 'okno logowania Windows (WAM)' }
+        'DeviceCode' { return 'kod w przeglądarce (strona microsoft.com/devicelogin; program otwiera ją i kopiuje kod)' }
+        default { return $(if ($Global:GraphClientId) { 'karta przeglądarki (własna aplikacja Entra ID)' } else { 'karta przeglądarki' }) }
+    }
 }
 
 # Rozłączenie Microsoft Graph: ostrzeżenia polecenia trafiają do dziennika zamiast do konsoli (po zamknięciu okna)
@@ -542,13 +633,17 @@ function Disconnect-HTGraph {
     foreach ($warning in @($graphWarnings)) { if ("$warning") { Write-Log -Message "Rozłączanie Microsoft Graph - ostrzeżenie: $warning" -Type 'Info' } }
 }
 
-# Microsoft Graph: logowanie w przeglądarce zamiast okna Windows (WAM), które potrafi otworzyć się za oknem programu lub poza ekranem
-function Disable-HTGraphWam {
+# Microsoft Graph: logowanie w przeglądarce zamiast okna Windows (WAM), które potrafi otworzyć się za oknem programu lub poza
+# ekranem (od wersji 2.34 działa tylko z własną aplikacją -ClientId) - albo z powrotem okno Windows (-Disable $false)
+function Set-HTGraphWamOption {
+    param([bool]$Disable = $true)
     $command = Get-Command -Name Set-MgGraphOption -ErrorAction SilentlyContinue
     if ($command -and $command.Parameters.ContainsKey("DisableLoginByWAM")) {
-        try { Set-MgGraphOption -DisableLoginByWAM $true -ErrorAction Stop } catch { Write-Log "Nie udało się wyłączyć logowania WAM w Microsoft Graph: $($_.Exception.Message)" "Warn" }
+        try { Set-MgGraphOption -DisableLoginByWAM $Disable -ErrorAction Stop } catch { Write-Log "Nie udało się ustawić logowania WAM w Microsoft Graph: $($_.Exception.Message)" "Warn" }
     }
 }
+
+function Disable-HTGraphWam { Set-HTGraphWamOption -Disable $true }
 
 # Nazwa organizacji Exchange Online do paska połączeń - nigdy pusta (pusta oznacza w pasku «niepołączono»)
 function Get-HTExchangeTenantName {
@@ -617,11 +712,84 @@ function Connect-Module {
                         return $false
                     }
                 }
-                Disable-HTGraphWam
+                $loginMode = Get-HTGraphLoginMode
+                Set-HTGraphWamOption -Disable ($loginMode -ne 'Wam')
                 $scopes = @(@($Global:GraphScopes) + @($ExtraScopes) | Where-Object { $_ } | Select-Object -Unique)
-                $connectParams = Get-HTGraphConnectParams -Scopes $scopes -TenantId "$tenantId"
-                Invoke-HTLogin -Title $(if ($tenantId) { "Microsoft 365 (GDAP)" } else { "Microsoft 365" }) -ScriptBlock { Connect-MgGraph @connectParams }.GetNewClosure()
-                $tenant = Get-HTGraphTenantName
+                # Własna aplikacja (karta przeglądarki); aplikacja jednodostępna - jej tenant, gdy nie łączymy z konkretnym tenantem
+                $clientId = if ($loginMode -eq 'Browser' -and $Global:GraphClientId) { [string]$Global:GraphClientId } else { '' }
+                $connectTenant = if ($tenantId) { "$tenantId" } elseif ($clientId -and $Global:GraphClientTenantId) { [string]$Global:GraphClientTenantId } else { '' }
+                # Ponowne logowanie z dodatkowymi uprawnieniami - to samo konto bez wyboru z listy
+                $loginHint = ''
+                if (@($ExtraScopes | Where-Object { $_ }).Count) { try { $loginHint = [string](Get-MgContext).Account } catch { $loginHint = '' } }
+                $connectParams = Get-HTGraphConnectParams -Scopes $scopes -TenantId $connectTenant -ClientId $clientId -DeviceCode:($loginMode -eq 'DeviceCode') -LoginHint $loginHint
+                Write-HTDebug { "Microsoft Graph: logowanie - $(Get-HTGraphLoginModeText -Mode $loginMode)$(if ($loginHint) { ", konto $loginHint" })" }
+                $loginTitle = if (@($ExtraScopes | Where-Object { $_ }).Count) { "Microsoft 365 - dodatkowe uprawnienia" } elseif ($Name -eq 'Microsoft.GraphGDAP') { "Microsoft 365 (GDAP)" } else { "Microsoft 365" }
+                $wasConnected = [bool]$Global:ConnectedToGraphAPI
+                # Moduł Graph pobiera token (logowanie w przeglądarce) dopiero przy pierwszym zapytaniu - zapytanie próbne w bloku
+                # logowania: przeglądarka otwiera się w oknie «Trwa logowanie» (Anuluj, limit czasu), a nieudane logowanie (anulowanie,
+                # brak zgody na uprawnienia) kończy łączenie błędem zamiast «Połączono» i zawieszenia następnego zapytania.
+                # Błąd odpowiedzi Graph (np. brak uprawnienia do organizacji) nie przeszkadza - token jest.
+                $loginBlock = {
+                    # Kod w przeglądarce (bez wątku w tle): komunikat z kodem - strona logowania i schowek od razu, w trakcie czekania
+                    Connect-MgGraph @connectParams | ForEach-Object { if ("$_" -and (Get-Command -Name Set-HTLoginDeviceCode -ErrorAction Ignore)) { [void](Set-HTLoginDeviceCode -Message "$_") } }
+                    try {
+                        $probe = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/organization?$select=displayName,id' -OutputType PSObject -ErrorAction Stop
+                        [PSCustomObject]@{ HTOrgName = [string](@($probe.value)[0].displayName) }
+                    }
+                    catch {
+                        $authError = $false
+                        $e = $_.Exception
+                        while ($e) {
+                            if ($e.GetType().FullName -match 'AuthenticationFailedException|CredentialUnavailableException|\.Msal\w*Exception$|OperationCanceledException' -or "$($e.Message)" -match 'InteractiveBrowserCredential|authentication failed|User canceled authentication|AADSTS\d+') { $authError = $true }
+                            $e = $e.InnerException
+                        }
+                        if ($authError) { throw }
+                    }
+                }.GetNewClosure()
+                # Kod w przeglądarce: logowanie w wątku w tle (okno nie zamarza, «Anuluj logowanie» przerywa od razu)
+                $deviceBlock = {
+                    param($a)
+                    $p = $a.Parameters
+                    Connect-MgGraph @p | ForEach-Object { [string]$_ }
+                    try {
+                        Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/organization?$select=displayName,id' -OutputType PSObject -ErrorAction Stop | ForEach-Object {
+                            if ($_ -is [string]) { $_ } else { [PSCustomObject]@{ HTOrgName = [string](@($_.value)[0].displayName) } }
+                        }
+                    }
+                    catch {
+                        $authError = $false
+                        $e = $_.Exception
+                        while ($e) {
+                            if ($e.GetType().FullName -match 'AuthenticationFailedException|CredentialUnavailableException|\.Msal\w*Exception$|OperationCanceledException' -or "$($e.Message)" -match 'DeviceCodeCredential|authentication failed|User canceled authentication|AADSTS\d+') { $authError = $true }
+                            $e = $e.InnerException
+                        }
+                        if ($authError) { throw }
+                    }
+                }
+                try {
+                    $loginItems = $null
+                    if ($loginMode -eq 'DeviceCode' -and (Get-Command -Name Invoke-HTDeviceCodeLogin -ErrorAction Ignore)) {
+                        $loginItems = Invoke-HTDeviceCodeLogin -Title $loginTitle -Parameters $connectParams -ScriptBlock $deviceBlock
+                    }
+                    if ($null -eq $loginItems) { $loginItems = @(Invoke-HTLogin -Title $loginTitle -Mode $(if ($loginMode -eq 'Wam') { 'Wam' } else { 'Browser' }) -ScriptBlock $loginBlock) }
+                    $orgName = @($loginItems | Where-Object { $_ -and $_.PSObject.Properties['HTOrgName'] } | ForEach-Object { [string]$_.HTOrgName } | Where-Object { $_ }) | Select-Object -Last 1
+                }
+                catch {
+                    Reset-HTGraphConnection -WasConnected:$wasConnected
+                    if ($_.Exception -is [System.OperationCanceledException]) { throw }
+                    if (@($ExtraScopes | Where-Object { $_ }).Count) {
+                        # Ponowne logowanie z dodatkowymi uprawnieniami - wyjaśnienie i propozycja połączenia bez nich: Assert-HTGraphScopes
+                        Write-Log "Nie zalogowano z dodatkowymi uprawnieniami Microsoft Graph ($($ExtraScopes -join ', ')): $($_.Exception.Message)" "Warn"
+                        return $false
+                    }
+                    if (Test-HTGraphAuthFailure $_) {
+                        Set-HTBusy -Busy $false
+                        if (Request-HTBasicGraphScopes) { return (Connect-Module -Name $Name -TenantId "$tenantId") }
+                        Set-HTBusy -Busy $true
+                    }
+                    throw
+                }
+                $tenant = if ($orgName) { $orgName } else { Get-HTGraphTenantName }
                 $Global:ConnectedToGraphAPI = $true
                 Update-ConnectionButtonText -Service "Graph" -TenantName $tenant
                 Write-Log "Połączono z Microsoft Graph ($tenant)$(if ($Name -eq 'Microsoft.GraphGDAP') { ' korzystając z GDAP' })." "Info&Notification"
@@ -753,6 +921,13 @@ function Connect-Module {
         $hint = if ($Name -eq 'PnP.PowerShell' -and "$($_.Exception.Message)" -match '(?i)host not reachable|No such host|nie jest znany|name or service not known|could not be resolved') {
             "`n`nSprawdź adres witryny - powinien mieć postać https://firma.sharepoint.com/sites/Dzial (nie domena firma.onmicrosoft.com)."
         }
+        elseif ($Name -like 'Microsoft.Graph*' -and (Test-HTGraphAuthFailure $_)) {
+            $how = Get-HTGraphLoginMode
+            $text = "`n`nLogowanie zostało anulowane albo konto nie może wyrazić zgody na wymagane uprawnienia (zgoda administratora: Entra ID > Aplikacje dla przedsiębiorstw > Microsoft Graph Command Line Tools > Uprawnienia)."
+            if ($how -eq 'DeviceCode') { $text += " Logowanie kodem bywa blokowane przez zasady dostępu warunkowego (AADSTS53003) - wtedy Ustawienia > «Logowanie»: okno logowania Windows albo własna aplikacja Entra ID." }
+            elseif ("$($_.Exception.Message)" -match 'AADSTS700016|AADSTS50194') { $text += " Aplikacja z ustawień (Client ID) nie istnieje w tym tenancie albo jest jednodostępna - podaj tenant aplikacji albo użyj aplikacji wielodostępnej." }
+            $text
+        }
         elseif ($Name -eq 'PnP.PowerShell' -and "$($_.Exception.Message)" -match '(?i)NotFound|\b404\b|not found') {
             "`n`nWitryna o tym adresie nie istnieje. Podaj adres istniejącej witryny (np. główną https://firma.sharepoint.com) albo kliknij «Wybierz witrynę» w oknie połączenia."
         }
@@ -817,8 +992,10 @@ function Show-HTModuleProblemDialog {
 
 <#
     Funkcja wymaga dodatkowych uprawnień Microsoft Graph (np. Policy.Read.All dla dostępu warunkowego): gdy połączenie ich
-    nie ma, pytanie o ponowne połączenie z nimi (ten sam tenant). Uprawnienia są dopisywane na stałe do GraphScopes, więc
-    kolejne logowania już je obejmują. Połączenie aplikacji (certyfikat) ma uprawnienia aplikacji - bez sprawdzania.
+    nie ma, pytanie o ponowne połączenie z nimi (ten sam tenant). Po udanym logowaniu uprawnienia są dopisywane na stałe do
+    GraphScopes, więc kolejne logowania już je obejmują. Nieudane logowanie (anulowane, bez zgody administratora) zamyka
+    połączenie (kontekst Graph został już podmieniony) i proponuje połączenie bez nowych uprawnień.
+    Połączenie aplikacji (certyfikat) ma uprawnienia aplikacji - bez sprawdzania.
     Zwraca $true, gdy można kontynuować.
 #>
 function Assert-HTGraphScopes {
@@ -830,19 +1007,29 @@ function Assert-HTGraphScopes {
     $granted = @($context.Scopes)
     $missing = @($Scopes | Where-Object { $granted -notcontains $_ })
     if ($missing.Count -eq 0) { return $true }
-    $ok = Show-HTConfirm -Title 'Dodatkowe uprawnienia Microsoft Graph' -ConfirmText 'Połącz ponownie' -Message "$Feature wymaga uprawnień: $($missing -join ', ').`n`nPołączyć ponownie z Microsoft 365 z tymi uprawnieniami? Otworzy się logowanie w przeglądarce; część uprawnień wymaga zgody administratora. Uprawnienia zostaną zapamiętane w ustawieniach."
+    $ok = Show-HTConfirm -Title 'Dodatkowe uprawnienia Microsoft Graph' -ConfirmText 'Połącz ponownie' -Message "$Feature wymaga uprawnień: $($missing -join ', ').`n`nPołączyć ponownie z Microsoft 365 z tymi uprawnieniami? Otworzy się logowanie w przeglądarce - zaloguj się tym samym kontem. Część uprawnień wymaga zgody administratora. Po udanym logowaniu uprawnienia zostaną zapamiętane w ustawieniach."
     if (-not $ok) { return $false }
+    $tenantId = "$($context.TenantId)"
+    if (-not (Connect-Module -Name "Microsoft.Graph" -TenantId $tenantId -ExtraScopes $missing)) {
+        # Uprawnienia trafiają do ustawień dopiero po udanym logowaniu - konto bez zgody na nie nie zalogowałoby się już wcale.
+        # Usuwane są też zapisane przed logowaniem przez wcześniejsze wersje programu.
+        Remove-HTGraphScopesFromConfig -Scopes $missing
+        if (-not $Global:ConnectedToGraphAPI) {
+            $again = Show-HTConfirm -Title 'Dodatkowe uprawnienia Microsoft Graph' -ConfirmText 'Połącz ponownie' -Message "Nie zalogowano z uprawnieniami: $($missing -join ', '). Logowanie zostało anulowane albo konto nie może wyrazić na nie zgody - część uprawnień wymaga zgody administratora (Entra ID > Aplikacje dla przedsiębiorstw > Microsoft Graph Command Line Tools > Uprawnienia > «Udziel zgody administratora»).`n`nPołączenie z Microsoft 365 zostało zamknięte. Połączyć ponownie bez tych uprawnień?"
+            if ($again) { [void](Connect-Module -Name "Microsoft.Graph" -TenantId $tenantId) }
+        }
+        return $false
+    }
+    if (-not (Test-HTGraphScopes -Scopes $Scopes)) {
+        Show-HTWarning -Title 'Uprawnienia Microsoft Graph' -Text "Połączenie nadal nie ma uprawnień: $(@($Scopes | Where-Object { @((Get-MgContext).Scopes) -notcontains $_ }) -join ', '). Sprawdź role konta i zgodę administratora (Entra ID > Aplikacje dla przedsiębiorstw > Microsoft Graph Command Line Tools)."
+        return $false
+    }
     $all = @(@($Global:GraphScopes) + $missing | Where-Object { $_ } | Select-Object -Unique)
     try {
         Set-HTConfigValue -Name "GraphScopes" -Value $all
         $Global:GraphScopes = $all
     }
     catch { Write-Log "Nie zapisano uprawnień Graph w konfiguracji: $($_.Exception.Message)" "Warn" }
-    if (-not (Connect-Module -Name "Microsoft.Graph" -TenantId "$($context.TenantId)" -ExtraScopes $missing)) { return $false }
-    if (-not (Test-HTGraphScopes -Scopes $Scopes)) {
-        Show-HTWarning -Title 'Uprawnienia Microsoft Graph' -Text "Połączenie nadal nie ma uprawnień: $(@($Scopes | Where-Object { @((Get-MgContext).Scopes) -notcontains $_ }) -join ', '). Sprawdź role konta i zgodę administratora (Entra ID > Aplikacje dla przedsiębiorstw > Microsoft Graph Command Line Tools)."
-        return $false
-    }
     return $true
 }
 
@@ -911,13 +1098,13 @@ function Connect-HTExchangeSession {
         }
         if ($ready) {
             Write-HTDebug { "Exchange: logowanie w wątku Exchange (moduł $path)" }
-            Invoke-HTLogin -Title $Title -ScriptBlock { Connect-HTExchangeWorker -ModulePath $path -Parameters $Parameters }.GetNewClosure()
+            Invoke-HTLogin -Title $Title -Mode $(if ($Global:LoginMethod -eq 'Wam') { 'Wam' } else { 'Browser' }) -ScriptBlock { Connect-HTExchangeWorker -ModulePath $path -Parameters $Parameters }.GetNewClosure()
             return
         }
     }
     # Wątek okna: pośrednicy z poprzedniego połączenia w wątku Exchange nie mogą przechwytywać poleceń
     if (Get-Command -Name Remove-HTServiceProxies -ErrorAction Ignore) { Remove-HTServiceProxies -Service 'Exchange' }
-    Invoke-HTLogin -Title $Title -ScriptBlock { Connect-ExchangeOnline @Parameters }.GetNewClosure()
+    Invoke-HTLogin -Title $Title -Mode $(if ($Global:LoginMethod -eq 'Wam') { 'Wam' } else { 'Browser' }) -ScriptBlock { Connect-ExchangeOnline @Parameters }.GetNewClosure()
 }
 
 function Initialize-HTSharePointSession {
@@ -941,6 +1128,8 @@ function Get-HTExchangeConnectParams {
     $params = @{ ShowBanner = $false; ErrorAction = "Stop" }
     $command = Get-Command -Name Connect-ExchangeOnline -ErrorAction SilentlyContinue
     if ($command -and $command.Parameters.ContainsKey("ShowProgress")) { $params.ShowProgress = $false }
+    # Ustawienia > «Logowanie»: przeglądarka (domyślnie) albo okno logowania Windows (WAM)
+    if ($Global:LoginMethod -eq 'Wam') { return $params }
     if ($command -and $command.Parameters.ContainsKey("DisableWAM")) { $params.DisableWAM = $true }
     elseif ($command) { Write-Log "Zaktualizuj moduł ExchangeOnlineManagement do 3.7.2 lub nowszego (Update-Module ExchangeOnlineManagement) - starsze wersje logują się w osobnym oknie zamiast w przeglądarce." "Warn" }
     return $params

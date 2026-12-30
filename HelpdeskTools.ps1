@@ -63,7 +63,7 @@ if ($HideConsole) {
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
 
 # Zmienne globalne
-$Global:AppVersion = "3.22.0"
+$Global:AppVersion = "3.23.0"
 $Global:HTScriptPath = $PSCommandPath
 $Global:HTRestarting = $false
 $Global:ConfigDir = Join-Path -Path $env:APPDATA -ChildPath "HelpdeskTools"
@@ -257,7 +257,8 @@ finally {
         "LogPasswordGeneration", "LogClientIDForPnP", "LastUsedClientID", "IsModuleActiveDirectoryLoaded",
         "DefaultSharepointSite", "DefaultUsageLocation", "GraphScopes", "ShowNotifications", "LogFileMaxSizeMB", "ExportPath",
         "InactiveDays", "AadSyncServer", "LoginTimeoutMinutes", "ConfirmBeforeClose", "AutoLockMinutes", "LogDir", "HTScriptPath", "HTRestarting", "HTActiveAccount",
-        "ShowOnPremises", "BackgroundQueries", "NotifyLongOperationsSeconds", "ShowSystemMailboxes", "HTSkippedModulePaths", "DebugLogging", "ExchangeInBackground", "SharePointInBackground"
+        "ShowOnPremises", "BackgroundQueries", "NotifyLongOperationsSeconds", "ShowSystemMailboxes", "HTSkippedModulePaths", "DebugLogging", "ExchangeInBackground", "SharePointInBackground",
+        "LoginMethod", "GraphClientId", "GraphClientTenantId"
     )
     Remove-Variable -Name $appVariables -Scope Global -ErrorAction SilentlyContinue
 }

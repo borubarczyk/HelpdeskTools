@@ -123,6 +123,8 @@ function Get-HTExactText {
     # Nazwa przycisku w podpowiedzi bywa bez «…» (Edytuj…  ->  «Edytuj - na wierszach…»)
     if ($trim.EndsWith('…')) { if ($script:Exact.TryGetValue($trim.Substring(0, $trim.Length - 1), [ref]$value)) { return $Text.Replace($trim, $value + '…') } }
     elseif ($script:Exact.TryGetValue($trim + '…', [ref]$value) -and $value.EndsWith('…')) { return $Text.Replace($trim, $value.Substring(0, $value.Length - 1)) }
+    # Etykieta pola z dwukropkiem («Konto:») - tłumaczenie tekstu bez dwukropka
+    if ($trim.Length -gt 1 -and $trim.EndsWith(':') -and $script:Exact.TryGetValue($trim.Substring(0, $trim.Length - 1).TrimEnd(), [ref]$value)) { return $Text.Replace($trim, $value.TrimEnd(':') + ':') }
     if ($trim -ceq $trim.ToUpperInvariant() -and $script:Upper.TryGetValue($trim, [ref]$value)) { return $Text.Replace($trim, $value) }
     return $null
 }

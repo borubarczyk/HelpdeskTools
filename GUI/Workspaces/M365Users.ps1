@@ -12,9 +12,13 @@ $panel = New-HTTargetPanel -Key 'm365users' -Title 'Użytkownicy Microsoft 365' 
     if ($u.UserType -eq 'Guest') { $sub += ' • gość' }
     @{ Key = $u.Id; Title = $(if ($u.DisplayName) { $u.DisplayName } else { $u.UserPrincipalName }); Sub = $sub
         Dot = $(if (-not $u.AccountEnabled) { 'off' } elseif ($u.UserType -eq 'Guest') { 'info' } elseif (-not $u.Licenses) { 'warn' } else { 'ok' })
-        Search = "$($u.Mail) $($u.JobTitle) $($u.Licenses) $($u.UserType)" }
+        Search = "$($u.Mail) $($u.JobTitle) $($u.Licenses) $($u.UserType)"; Kind = $(if ($u.UserType -eq 'Guest') { 'Guest' } else { 'Member' })
+        State = $(if ($u.AccountEnabled -eq $false) { 'Disabled' } else { 'Enabled' }) }
 }
 Add-HTPanelLoader -Panel $panel -Service 'Graph' -Loader { param($p) Get-HTM365Users } | Out-Null
+# Nad listą: rodzaj konta i stan (np. tylko zablokowane konta organizacji) - wybór zapamiętany
+Add-HTPanelFilter -Panel $panel -Field 'Kind' -Options ([ordered]@{ 'Wszyscy' = ''; 'Konta organizacji' = 'Member'; 'Goście' = 'Guest' }) | Out-Null
+Add-HTPanelFilter -Panel $panel -Field 'State' -Options ([ordered]@{ 'Wszystkie' = ''; 'Aktywne' = 'Enabled'; 'Zablokowane' = 'Disabled' }) | Out-Null
 Add-HTPanelHint -Panel $panel -Text 'Kropka: zielona - aktywne z licencją, żółta - bez licencji, szara - zablokowane, niebieska - gość.' | Out-Null
 
 function Get-HTM365Label { param($u) if ($u.UserPrincipalName) { [string]$u.UserPrincipalName } else { [string]$u.DisplayName } }
@@ -32,10 +36,28 @@ Register-HTModule -Workspace 'M365' -Category 'Konto' -Key 'm365.details' -Title
     -Description 'Pełne informacje o koncie: kontakt, logowanie, synchronizacja z AD, licencje, metody MFA i grupy.' -Build {
     param($m)
     $row = Add-HTToolbarRow -Module $m
+    Add-HTLabel -Parent $row -Text 'Widok' | Out-Null
+    $m.C.View = Add-HTComboBox -Parent $row -Items @('Automatycznie (1 obiekt - pola, więcej - wiersz = obiekt)', 'Pola (wiersz = pole)', 'Konta (wiersz = konto)') -Width 300
     Add-HTButton -Parent $row -Module $m -Text 'Pokaż szczegóły' -Icon 'E8A1' -Primary -OnClick {
         param($m)
-        Invoke-HTTargetQuery -Module $m -Name 'Szczegóły konta' -Label { param($t) Get-HTM365Label $t } -Action { param($t) ConvertTo-HTDetailRows -Data (Get-HTM365UserDetail -Id $t.Id) }
+        if (Test-HTSummaryView -Module $m) {
+            $m.ResultHint = 'Dwuklik na koncie - wszystkie pola; widok «Pola» - filtrowanie jednego pola we wszystkich kontach'
+            Invoke-HTTargetQuery -Module $m -Name 'Zestawienie kont' -Label { param($t) Get-HTM365Label $t } -Action { param($t) ConvertTo-HTM365UserSummaryRow -Detail (Get-HTM365UserDetail -Id $t.Id) }
+        }
+        else {
+            $m.ResultHint = $null
+            Invoke-HTTargetQuery -Module $m -Name 'Szczegóły konta' -Label { param($t) Get-HTM365Label $t } -Action { param($t) ConvertTo-HTDetailRows -Data (Get-HTM365UserDetail -Id $t.Id) }
+        }
     } | Out-Null
+    Add-HTLabel -Parent $row -Hint -Text '«Konta» - jedno konto w wierszu (porównanie wielu kont), dwuklik otwiera wszystkie jego pola; «Pola» - wiersz = pole (np. filtr jednego pola i jego wartości).' | Out-Null
+    $m.RowDoubleClick = {
+        param($m, $row)
+        $item = Get-HTObjectValue $row '__obj'
+        if ($item -and $item.PSObject.Properties['__detail'] -and $item.__detail) {
+            Show-HTDataViewer -Title "Konto: $($item.Konto)" -Description "$($item.UPN)" -Data @(ConvertTo-HTDetailRows -Data $item.__detail) -ExportName "konto_$($item.UPN)" -Icon 'E77B'
+        }
+        else { Show-HTRowDetails -Module $m -Row $row }
+    }
     Add-HTButton -Parent $row -Module $m -Text 'Otwórz w Entra' -Icon 'E8A7' -OnClick {
         param($m)
         foreach ($t in @(Get-HTTargets -Module $m | Select-Object -First 5)) { Start-Process "https://entra.microsoft.com/#view/Microsoft_AAD_UsersAndTenants/UserProfileMenuBlade/~/overview/userId/$($t.Id)" }
@@ -1117,6 +1139,56 @@ Register-HTM365Report -Key 'm365.rep.admins' -Title 'Role administracyjne' -Icon
 Register-HTM365Report -Key 'm365.rep.failed' -Title 'Nieudane logowania' -Icon 'E7BA' -Days -DefaultDays 24 -DaysLabel 'Ostatnie godziny:' `
     -Description 'Nieudane logowania w całej organizacji (np. ataki password spray, zablokowane konta, błędne MFA).' -Query { param($m, $hours) Get-HTM365FailedSignIns -Hours ([Math]::Min(720, $hours)) }
 
+# Logi logowań całej organizacji: pobranie (w tle) i widoki z pamięci - zmiana widoku nie pobiera danych ponownie
+function Get-HTSignInLogQuery {
+    param([Parameter(Mandatory)][hashtable]$Module)
+    $c = $Module.C
+    return [ordered]@{
+        Days   = [int]@((Get-HTSignInLogPeriods).Keys)[[Math]::Max(0, $c.Period.SelectedIndex)]
+        Kind   = [string]@((Get-HTSignInLogKinds).Keys)[[Math]::Max(0, $c.Kind.SelectedIndex)]
+        Result = [string]@((Get-HTSignInLogResults).Keys)[[Math]::Max(0, $c.Result.SelectedIndex)]
+        User   = ([string]$c.User.Text).Trim()
+        App    = ([string]$c.App.Text).Trim()
+        Max    = [int](Get-HTNum $c.Max)
+    }
+}
+
+function Show-HTSignInLogView {
+    # Widok z pobranych już logowań (bez ponownego pobierania)
+    param([Parameter(Mandatory)][hashtable]$Module)
+    $cache = $Module.Data.SignInLog
+    if (-not $cache -or $null -eq $cache.Raw) { return }
+    $view = [string]@((Get-HTSignInLogViews).Keys)[[Math]::Max(0, $Module.C.View.SelectedIndex)]
+    $title = (Get-HTSignInLogViews)[$view]
+    $Module.ResultHint = if ($view -eq 'Entries') { 'Czerwone - nieudane logowania; prawy przycisk - pokaż logowania konta, zaznacz na liście użytkowników' } else { 'Dwuklik albo prawy przycisk «Pokaż logowania konta» - wpisy wybranego konta' }
+    Invoke-HTQuery -Module $Module -Name "Logi logowań - $title" -Arguments @{ Raw = $cache.Raw; View = $view } -ScriptBlock { param($a) ConvertTo-HTSignInLogView -SignIns $a.Raw -View $a.View } | Out-Null
+}
+
+function Invoke-HTSignInLogQuery {
+    param([Parameter(Mandatory)][hashtable]$Module)
+    if (-not (Assert-HTGraphScopes -Scopes @('AuditLog.Read.All') -Feature 'Logi logowań')) { return }
+    $q = Get-HTSignInLogQuery -Module $Module
+    $view = [string]@((Get-HTSignInLogViews).Keys)[[Math]::Max(0, $Module.C.View.SelectedIndex)]
+    $cache = [hashtable]::Synchronized(@{ Raw = $null; Query = $q })
+    $Module.Data.SignInLog = $null
+    $title = "Logi logowań - $((Get-HTSignInLogPeriods)[[string]$q.Days])"
+    $count = Invoke-HTQuery -Module $Module -Name $title -Background -Arguments @{ Query = $q; View = $view; Cache = $cache } -ScriptBlock {
+        param($a)
+        $q = $a.Query
+        $raw = @(Get-HTM365SignInLog -Days $q.Days -Kind $q.Kind -Result $q.Result -User $q.User -App $q.App -Max $q.Max)
+        $a.Cache.Raw = $raw
+        ConvertTo-HTSignInLogView -SignIns $raw -View $a.View
+    }
+    if ($null -ne $cache.Raw) {
+        $Module.Data.SignInLog = $cache
+        $raw = @($cache.Raw)
+        $failed = @($raw | Where-Object { [int]$_.status.errorCode -ne 0 }).Count
+        Set-HTStatus -Text "Logowań: $($raw.Count), nieudanych: $failed - zmiana «Widoku» bez ponownego pobierania"
+        if ($raw.Count -ge $q.Max) { Show-HTToast "Pobrano limit $($q.Max) najnowszych logowań - starsze pominięto. Zawęź okres, konto albo wynik, albo zwiększ limit." 'warn' 8 }
+    }
+    if ($count -and $view -eq 'Entries') { $Module.ResultHint = 'Czerwone - nieudane logowania; prawy przycisk - pokaż logowania konta, zaznacz na liście użytkowników' }
+}
+
 # Raporty użycia: kto faktycznie korzysta z poczty, OneDrive, Teams i aplikacji (licencje do odzyskania, pełne skrzynki)
 function Invoke-HTUsageReportQuery {
     param([Parameter(Mandatory)][hashtable]$Module)
@@ -1182,6 +1254,58 @@ Register-HTModule -Workspace 'M365' -Category 'Raporty' -Key 'm365.rep.usage' -T
         Show-HTToast "Zaznaczono na liście: $found (np. do licencji, blokady lub offboardingu)." 'ok'
     }
     Add-HTRowAction -Module $m -Text 'Otwórz w przeglądarce' -Icon 'E8A7' -Action { param($m, $rows) foreach ($r in @($rows | Where-Object { [string]$_.Adres -match '^https://' } | Select-Object -First 5)) { Start-Process ([string]$r.Adres) } }
+}
+
+Register-HTModule -Workspace 'M365' -Category 'Raporty' -Key 'm365.rep.signinlog' -Title 'Logi logowań' -Icon 'E81C' -Service 'Graph' `
+    -Description 'Logowania wszystkich kont z ostatniego dnia, 7 albo 30 dni: interaktywne i nieinteraktywne, udane i nieudane, filtr konta i aplikacji. Widoki: wpisy, konta (nieudane, kraje, adresy IP, najczęstszy błąd), aplikacje, kraje i błędy z opisem. Dziennik Entra ID przechowuje 30 dni (AuditLog.Read.All, Entra ID P1).' -Build {
+    param($m)
+    $row = Add-HTToolbarRow -Module $m
+    Add-HTLabel -Parent $row -Text 'Okres:' | Out-Null
+    $m.C.Period = Add-HTComboBox -Parent $row -Items @((Get-HTSignInLogPeriods).Values) -Width 170
+    Add-HTLabel -Parent $row -Text 'Rodzaj:' | Out-Null
+    $m.C.Kind = Add-HTComboBox -Parent $row -Items @((Get-HTSignInLogKinds).Values) -Width 290
+    Add-HTLabel -Parent $row -Text 'Wynik:' | Out-Null
+    $m.C.Result = Add-HTComboBox -Parent $row -Items @((Get-HTSignInLogResults).Values) -Width 120
+    $row2 = Add-HTToolbarRow -Module $m
+    Add-HTLabel -Parent $row2 -Text 'Konto:' | Out-Null
+    $m.C.User = Add-HTTextBox -Parent $row2 -Placeholder 'UPN albo jego początek (puste - wszystkie)' -Width 260
+    Add-HTLabel -Parent $row2 -Text 'Aplikacja:' | Out-Null
+    $m.C.App = Add-HTTextBox -Parent $row2 -Placeholder 'początek nazwy, np. Microsoft Teams' -Width 220
+    Add-HTLabel -Parent $row2 -Text 'Maks. wpisów:' | Out-Null
+    $m.C.Max = Add-HTNumeric -Parent $row2 -Value 5000 -Minimum 100 -Maximum 200000
+    $row3 = Add-HTToolbarRow -Module $m
+    Add-HTLabel -Parent $row3 -Text 'Widok:' | Out-Null
+    $m.C.View = Add-HTComboBox -Parent $row3 -Items @((Get-HTSignInLogViews).Values) -Width 220
+    Add-HTButton -Parent $row3 -Module $m -Text 'Pobierz logowania' -Icon 'E81C' -Primary -OnClick { param($m) Invoke-HTSignInLogQuery -Module $m } | Out-Null
+    Add-HTLabel -Parent $row3 -Hint -Text 'Zmiana widoku pokazuje pobrane logowania inaczej - bez ponownego pobierania. Nieinteraktywnych logowań bywa bardzo dużo: zacznij od 1 dnia albo filtra konta.' | Out-Null
+    Register-HTControlHandler -Control $m.C.View -EventName 'SelectionChanged' -Module $m -Action { param($m, $s) Show-HTSignInLogView -Module $m }
+    # Wpisy jednego konta: z widoku zestawień (konto, wpisy) - filtr konta i ponowne pobranie wpisów
+    $showAccount = {
+        param($m, $rows)
+        $upn = @($rows | ForEach-Object { if ($_.PSObject.Properties['Konto']) { [string]$_.Konto } elseif ($_.PSObject.Properties['Użytkownik']) { [string]$_.Użytkownik } } | Where-Object { $_ -match '@' } | Select-Object -First 1)[0]
+        if (-not $upn) { Show-HTToast 'Zaznacz wiersz z kontem (widok «Wpisy» albo «Konta»).' 'warn'; return }
+        $m.Data.SignInLog = $null
+        $m.C.User.Text = $upn
+        $m.C.View.SelectedIndex = 0
+        Invoke-HTSignInLogQuery -Module $m
+    }
+    Add-HTRowAction -Module $m -Text 'Pokaż logowania konta' -Icon 'E81C' -Action $showAccount
+    Add-HTRowAction -Module $m -Text 'Zaznacz na liście użytkowników' -Icon 'E8B3' -Action {
+        param($m, $rows)
+        $upns = @($rows | ForEach-Object { foreach ($n in 'Konto', 'Użytkownik') { if ($_.PSObject.Properties[$n]) { ([string]$_.$n).ToLowerInvariant() } } } | Where-Object { $_ -match '@' } | Select-Object -Unique)
+        $p = Get-HTPanel 'm365users'
+        $found = 0
+        foreach ($r in $p.Table.Rows) { if ($upns -contains ([string]$r['Sub']).Split(' ')[0].ToLowerInvariant()) { $r['Sel'] = $true; $found++ } }
+        Update-HTTargetCount $p
+        Show-HTToast "Zaznaczono na liście: $found (np. reset hasła, blokada, diagnoza logowania)." 'ok'
+    }
+    $m.RowDoubleClick = {
+        param($m, $row)
+        $item = Get-HTObjectValue $row '__obj'
+        if ($item -and $item.PSObject.Properties['Konto'] -and "$($item.Konto)" -match '@') { & $m.Data.ShowAccount $m @($item) }
+        else { Show-HTRowDetails -Module $m -Row $row }
+    }
+    $m.Data.ShowAccount = $showAccount
 }
 #endregion
 
